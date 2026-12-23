@@ -1,0 +1,38 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Start the GUI and take screenshots
+        shell: pwsh
+        run: tools/screenshot.ps1 -Exe build/bin/HyperClickerGUI.exe -OutDir screenshots
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HyperClicker
+          path: build/bin/*.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: screenshots/*.png
