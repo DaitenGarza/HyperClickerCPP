@@ -5,8 +5,6 @@
 #include "KeyMap.h"
 
 #include <algorithm>
-#include <chrono>
-#include <future>
 #include <random>
 #include <utility>
 
@@ -57,7 +55,7 @@ struct MacroEngine::Firing {
 
     // Waits for `seconds`, or until asked to stop. Returns true if stopped.
     //
-    // The event wait covers the bulk of the time at ~1 ms granularity (main
+    // The event wait covers the bulk of the time at ~1 ms granularity (wWinMain
     // calls timeBeginPeriod(1)); a short spin makes up the remainder.
     bool wait(double seconds) const {
         LARGE_INTEGER freq, now;
@@ -129,10 +127,6 @@ void MacroEngine::stop() {
 }
 
 // Timing
-
-int MacroEngine::getCps() const {
-    return 1000 / std::max(1, pressMs.load() + releaseMs.load());
-}
 
 void MacroEngine::setCps(int cps) {
     const int total = std::max(2, 1000 / std::clamp(cps, 1, 1000));
@@ -219,18 +213,6 @@ void MacroEngine::beginCapture(CaptureCallback cb) {
 void MacroEngine::cancelCapture() {
     std::lock_guard<std::mutex> lock(mutex_);
     captureCallback_ = nullptr;
-}
-
-WORD MacroEngine::captureNextKey(int timeoutMs) {
-    auto promise = std::make_shared<std::promise<WORD>>();
-    auto result  = promise->get_future();
-    beginCapture([promise](WORD vk) { promise->set_value(vk); });
-
-    result.wait_for(std::chrono::milliseconds(timeoutMs));
-    cancelCapture();
-    // Checked after cancelling, in case the key arrived right at the deadline.
-    const bool ready = result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-    return ready ? result.get() : static_cast<WORD>(0);
 }
 
 // Hook callbacks. These run on the hook thread, and Windows delays all input

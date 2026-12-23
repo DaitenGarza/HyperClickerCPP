@@ -40,24 +40,9 @@ It has been tested with Geometry Dash, Roblox, Firefox and Notepad. HyperClicker
 
 Your settings are saved in `hyperclicker.cfg`, next to the `.exe`. Delete it to start over.
 
-## Console version
+## Accessibility
 
-`HyperClickerCPP.exe` does the same job from a command prompt and shares the same settings file. It's also the better choice with a screen reader, which can't read the main window yet.
-
-| Command                | What it does                                      |
-|------------------------|---------------------------------------------------|
-| `on`, `off`            | Turn repeating on or off                          |
-| `add`                  | Add the next key you press                        |
-| `addmouse <l\|r\|m>`   | Add the left, right or middle mouse button        |
-| `list`                 | List the keys being repeated, with their ids      |
-| `remove <id>`          | Remove one, such as `remove kb:32`                |
-| `press <1-500>`        | Set key down, in ms                               |
-| `release <1-500>`      | Set key up, in ms                                 |
-| `cps <1-1000>`         | Set both from a rate per second                   |
-| `toggle`               | Change the on/off key to the next key you press   |
-| `status`               | Show the current settings                         |
-| `save`                 | Save now (also happens on exit)                   |
-| `quit`                 | Save and exit                                     |
+Everything works from the keyboard: Tab to move, Space or Enter to press, arrow keys for the sliders, and Delete to remove a key. The window follows the Windows light, dark and high-contrast settings. Screen readers can't read it yet.
 
 ## Building
 

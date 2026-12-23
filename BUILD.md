@@ -15,14 +15,7 @@ cmake -S . -B build -A x64
 cmake --build build --config Release
 ```
 
-This gives you two programs in `build\bin`:
-
-| File                  | What it is          |
-|-----------------------|---------------------|
-| `HyperClickerGUI.exe` | The main window     |
-| `HyperClickerCPP.exe` | The console version |
-
-Both link the C++ runtime statically, so you can copy them to another PC and run them as they are.
+This gives you `build\bin\HyperClickerGUI.exe`. It links the C++ runtime statically, so you can copy it to another PC and run it as it is.
 
 ## With MinGW-w64
 
@@ -39,8 +32,7 @@ GCC 13 also works, including as a cross-compiler from Linux. It has to be the `p
 | `src/ConfigManager.*`         | Reads and writes `hyperclicker.cfg`                             |
 | `src/gui_main.cpp`            | The window: layout, drawing, mouse and keyboard                 |
 | `src/Theme.*`, `src/Canvas.*` | Colours, and drawing helpers                                    |
-| `src/main.cpp`                | The console version                                             |
-| `src/app.rc`                  | Icon, version details and manifest for both programs            |
+| `src/app.rc`                  | Icon, version details and manifest                               |
 | `tools/screenshot.ps1`        | Checks that the window starts, and takes the README pictures    |
 
 If you change `MacroEngine`, never wait on a repeating thread from a hook callback. That thread may be inside `SendInput`, which waits for the hook callback to return, so input across Windows stalls until the hook times out.

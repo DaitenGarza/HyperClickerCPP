@@ -62,7 +62,7 @@ bool ConfigManager::save(const std::filesystem::path& path, const MacroEngine& e
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) return false;
 
-    f << "# HyperClickerCPP config v1\n";
+    f << "# HyperClicker config v1\n";
     f << "press_ms=" << engine.pressMs.load()   << "\n";
     f << "release_ms=" << engine.releaseMs.load() << "\n";
     f << "toggle_vk=" << static_cast<int>(engine.getToggleVk()) << "\n";

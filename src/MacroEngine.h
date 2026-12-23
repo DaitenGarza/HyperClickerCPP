@@ -56,8 +56,8 @@ public:
     std::atomic<int>  pressMs{5};
     std::atomic<int>  releaseMs{5};
 
-    int  getCps() const;                 // derived: 1000 / (press + release)
-    void setCps(int cps);                // splits evenly into press + release
+    // Sets both from a rate, split evenly. Older settings files store a rate.
+    void setCps(int cps);
 
     // Changing the toggle key removes any bind on that key.
     void setToggleVk(WORD vk);
@@ -76,9 +76,6 @@ public:
     // `cb` runs once, on the hook thread, so it must return quickly.
     void beginCapture(CaptureCallback cb);
     void cancelCapture();
-
-    // Blocking form of the above. Returns 0 on timeout.
-    WORD captureNextKey(int timeoutMs);
 
     // Callbacks may run on the hook thread. Set them before start().
     void setToggleCallback(ToggleCallback cb);
