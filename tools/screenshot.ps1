@@ -35,6 +35,8 @@ $app = Join-Path $dir (Split-Path $Exe -Leaf)
 function Save-Window([IntPtr] $hwnd, [string] $path) {
     $r = New-Object Native+Rect
     [void][Native]::DwmGetWindowAttribute($hwnd, 9, [ref] $r, 16)   # bounds without the shadow
+    # The outermost pixel is a translucent border that shows what is behind it.
+    $r.Left++; $r.Right--; $r.Bottom--
     $bitmap = New-Object Drawing.Bitmap ($r.Right - $r.Left), ($r.Bottom - $r.Top)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
     $graphics.CopyFromScreen($r.Left, $r.Top, 0, 0, $bitmap.Size)
