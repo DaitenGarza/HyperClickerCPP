@@ -6,16 +6,25 @@ Gdiplus::Color toColor(COLORREF c) {
     return Gdiplus::Color(255, GetRValue(c), GetGValue(c), GetBValue(c));
 }
 
-void addRoundRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float radius) {
-    const float d = std::min({ radius * 2.0f, w, h });
-    if (d <= 0.0f) {
-        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+// Coordinates come in as double, so that callers can mix in whole pixels
+// without casting. GDI+ itself works in float.
+Gdiplus::REAL real(double v) { return static_cast<Gdiplus::REAL>(v); }
+
+Gdiplus::RectF toRectF(const RECT& r) {
+    return { real(r.left), real(r.top), real(r.right - r.left), real(r.bottom - r.top) };
+}
+
+void addRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, double radius) {
+    const Gdiplus::REAL d = std::min({ real(radius * 2), r.Width, r.Height });
+    if (d <= 0) {
+        path.AddRectangle(r);
         return;
     }
-    path.AddArc(x,         y,         d, d, 180, 90);
-    path.AddArc(x + w - d, y,         d, d, 270, 90);
-    path.AddArc(x + w - d, y + h - d, d, d,   0, 90);
-    path.AddArc(x,         y + h - d, d, d,  90, 90);
+    const Gdiplus::REAL right = r.X + r.Width - d, bottom = r.Y + r.Height - d;
+    path.AddArc(r.X,   r.Y,    d, d, 180, 90);
+    path.AddArc(right, r.Y,    d, d, 270, 90);
+    path.AddArc(right, bottom, d, d,   0, 90);
+    path.AddArc(r.X,   bottom, d, d,  90, 90);
     path.CloseFigure();
 }
 
@@ -34,28 +43,27 @@ void Canvas::fill(const RECT& r, COLORREF color) {
                             static_cast<INT>(r.right - r.left), static_cast<INT>(r.bottom - r.top));
 }
 
-void Canvas::fillRound(const RECT& r, float radius, COLORREF color) {
+void Canvas::fillRound(const RECT& r, double radius, COLORREF color) {
     Gdiplus::GraphicsPath path;
-    addRoundRect(path, static_cast<float>(r.left), static_cast<float>(r.top),
-                 static_cast<float>(r.right - r.left), static_cast<float>(r.bottom - r.top), radius);
+    addRoundRect(path, toRectF(r), radius);
     Gdiplus::SolidBrush brush(toColor(color));
     graphics_.FillPath(&brush, &path);
 }
 
 // The stroke is drawn inside `r`.
-void Canvas::strokeRound(const RECT& r, float radius, float width, COLORREF color) {
-    const float half = width / 2.0f;
+void Canvas::strokeRound(const RECT& r, double radius, double width, COLORREF color) {
+    Gdiplus::RectF centre = toRectF(r);
+    centre.Inflate(real(-width / 2), real(-width / 2));
     Gdiplus::GraphicsPath path;
-    addRoundRect(path, r.left + half, r.top + half,
-                 r.right - r.left - width, r.bottom - r.top - width, radius - half);
-    Gdiplus::Pen pen(toColor(color), width);
+    addRoundRect(path, centre, radius - width / 2);
+    Gdiplus::Pen pen(toColor(color), real(width));
     graphics_.DrawPath(&pen, &path);
 }
 
-void Canvas::fillTopCorner(const RECT& r, float radius, bool left, COLORREF color) {
-    const float x1 = static_cast<float>(r.left),  y1 = static_cast<float>(r.top);
-    const float x2 = static_cast<float>(r.right), y2 = static_cast<float>(r.bottom);
-    const float d  = radius * 2.0f;
+void Canvas::fillTopCorner(const RECT& r, double radius, bool left, COLORREF color) {
+    const Gdiplus::REAL x1 = real(r.left),  y1 = real(r.top);
+    const Gdiplus::REAL x2 = real(r.right), y2 = real(r.bottom);
+    const Gdiplus::REAL d  = real(radius * 2);
     Gdiplus::GraphicsPath path;
     if (left) {
         path.AddArc(x1, y1, d, d, 180, 90);
@@ -71,16 +79,16 @@ void Canvas::fillTopCorner(const RECT& r, float radius, bool left, COLORREF colo
     graphics_.FillPath(&brush, &path);
 }
 
-void Canvas::circle(float cx, float cy, float radius, COLORREF color) {
+void Canvas::circle(double cx, double cy, double radius, COLORREF color) {
     Gdiplus::SolidBrush brush(toColor(color));
-    graphics_.FillEllipse(&brush, cx - radius, cy - radius, radius * 2, radius * 2);
+    graphics_.FillEllipse(&brush, real(cx - radius), real(cy - radius), real(radius * 2), real(radius * 2));
 }
 
-void Canvas::line(float x1, float y1, float x2, float y2, float width, COLORREF color) {
-    Gdiplus::Pen pen(toColor(color), width);
+void Canvas::line(double x1, double y1, double x2, double y2, double width, COLORREF color) {
+    Gdiplus::Pen pen(toColor(color), real(width));
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapRound);
-    graphics_.DrawLine(&pen, x1, y1, x2, y2);
+    graphics_.DrawLine(&pen, real(x1), real(y1), real(x2), real(y2));
 }
 
 void Canvas::text(const std::wstring& s, RECT r, HFONT font, COLORREF color, UINT flags) {

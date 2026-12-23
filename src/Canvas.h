@@ -23,12 +23,12 @@ public:
     explicit Canvas(HDC dc);
 
     void fill(const RECT& r, COLORREF color);
-    void fillRound(const RECT& r, float radius, COLORREF color);
-    void strokeRound(const RECT& r, float radius, float width, COLORREF color);
+    void fillRound(const RECT& r, double radius, COLORREF color);
+    void strokeRound(const RECT& r, double radius, double width, COLORREF color);
     // Fills `r` with only its top-left (or top-right) corner rounded.
-    void fillTopCorner(const RECT& r, float radius, bool left, COLORREF color);
-    void circle(float cx, float cy, float radius, COLORREF color);
-    void line(float x1, float y1, float x2, float y2, float width, COLORREF color);
+    void fillTopCorner(const RECT& r, double radius, bool left, COLORREF color);
+    void circle(double cx, double cy, double radius, COLORREF color);
+    void line(double x1, double y1, double x2, double y2, double width, COLORREF color);
 
     void text(const std::wstring& s, RECT r, HFONT font, COLORREF color, UINT flags = DT_LEFT);
 

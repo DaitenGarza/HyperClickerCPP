@@ -140,7 +140,7 @@ private:
     void paintKeycap(Canvas& c, const RECT& r, bool live);
     void paintButton(Canvas& c, const Target& target, const std::wstring& label, bool enabled = true);
     void paintMouseGlyph(Canvas& c, int x, int cy, int button, COLORREF color);
-    void paintFocus(Canvas& c, const Target& target, const RECT& r, float radius, COLORREF color);
+    void paintFocus(Canvas& c, const Target& target, const RECT& r, double radius, COLORREF color);
 
     const Control* find(const Target& target) const;
     Target hitTest(POINT p) const;
@@ -508,13 +508,13 @@ void App::paintBand(Canvas& c) {
 
     const Target target{ Part::Switch, {} };
     const RECT   r      = find(target)->rect;
-    const float  radius = heightOf(r) / 2.0f;
+    const double  radius = heightOf(r) / 2.0;
     const COLORREF off  = hot_ == target ? theme_.ink : theme_.edge;
     c.fillRound(r, radius, mix(theme_.surface, theme_.onLive, switchPos_));
-    c.strokeRound(r, radius, static_cast<float>(px(2)), mix(off, theme_.onLive, switchPos_));
+    c.strokeRound(r, radius, px(2), mix(off, theme_.onLive, switchPos_));
 
-    const float travel = widthOf(r) - 2 * radius;
-    c.circle(static_cast<float>(r.left + radius + travel * switchPos_), r.top + radius,
+    const double travel = widthOf(r) - 2 * radius;
+    c.circle(r.left + radius + travel * switchPos_, r.top + radius,
              radius - px(pressed_ == target ? 8 : 7), mix(off, theme_.live, switchPos_));
     paintFocus(c, target, r, radius, ink);
 }
@@ -568,14 +568,14 @@ void App::paintSlider(Canvas& c, const Target& target, const std::wstring& label
            DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
 
     const int   mid    = (r.top + r.bottom) / 2, half = px(2);
-    const float radius = static_cast<float>(px(8));
-    const float x      = static_cast<float>(r.left + radius + (widthOf(r) - 2 * radius) * msToPosition(ms));
-    c.fillRound({ r.left, mid - half, r.right, mid + half }, static_cast<float>(half), theme_.edge);
-    c.fillRound({ r.left, mid - half, static_cast<LONG>(x), mid + half }, static_cast<float>(half), theme_.ink);
+    const double radius = px(8);
+    const double x      = r.left + radius + (widthOf(r) - 2 * radius) * msToPosition(ms);
+    c.fillRound({ r.left, mid - half, r.right, mid + half }, half, theme_.edge);
+    c.fillRound({ r.left, mid - half, static_cast<LONG>(x), mid + half }, half, theme_.ink);
 
     const bool grabbed = pressed_ == target;
-    c.circle(x, static_cast<float>(mid), radius + px(3), theme_.canvas);
-    c.circle(x, static_cast<float>(mid), radius + (grabbed || hot_ == target ? px(1) : 0), theme_.ink);
+    c.circle(x, mid, radius + px(3), theme_.canvas);
+    c.circle(x, mid, radius + (grabbed || hot_ == target ? px(1) : 0), theme_.ink);
 
     const int ring = px(8);
     paintFocus(c, target, { static_cast<LONG>(x) - ring, mid - ring, static_cast<LONG>(x) + ring, mid + ring },
@@ -601,7 +601,7 @@ void App::paintCaps(Canvas& c) {
         const int view = heightOf(capsView_), x = px(WIDTH - MARGIN / 2) - px(2);
         const int size = std::max(px(24), MulDiv(view, view, capsContent_));
         const int top  = capsView_.top + MulDiv(view - size, capsScroll_, capsContent_ - view);
-        c.fillRound({ x, top, x + px(4), top + size }, static_cast<float>(px(2)), theme_.edge);
+        c.fillRound({ x, top, x + px(4), top + size }, px(2), theme_.edge);
     }
 }
 
@@ -624,16 +624,16 @@ void App::paintCap(Canvas& c, const KeyBind& bind) {
 
     const bool     strong = hot_ == remove || (showFocus_ && focus_ == target);
     const COLORREF cross  = live ? theme_.onLive : strong ? theme_.ink : theme_.muted;
-    const float    cx = r.right - px(17) + 0.5f, my = cy + 0.5f, arm = px(4) + (strong ? 0.5f : 0.0f);
-    const float    width = (strong ? 2.0f : 1.5f) * dpi_ / 96.0f;
+    const double    cx = r.right - px(17) + 0.5, my = cy + 0.5, arm = px(4) + (strong ? 0.5 : 0.0);
+    const double    width = (strong ? 2.0 : 1.5) * dpi_ / 96.0;
     c.line(cx - arm, my - arm, cx + arm, my + arm, width, cross);
     c.line(cx - arm, my + arm, cx + arm, my - arm, width, cross);
-    paintFocus(c, target, r, static_cast<float>(px(6)), theme_.ink);
+    paintFocus(c, target, r, px(6), theme_.ink);
 }
 
 // A key with a thicker front edge; pressed down and lit while repeating.
 void App::paintKeycap(Canvas& c, const RECT& r, bool live) {
-    const float radius = static_cast<float>(px(6));
+    const double radius = px(6);
     const int   b = px(1);
     c.fillRound(r, radius, live ? theme_.ink : theme_.edge);
     c.fillRound({ r.left + b, r.top + b, r.right - b, r.bottom - (live ? b : px(3)) }, radius - b,
@@ -642,19 +642,19 @@ void App::paintKeycap(Canvas& c, const RECT& r, bool live) {
 
 void App::paintButton(Canvas& c, const Target& target, const std::wstring& label, bool enabled) {
     const RECT  r      = find(target)->rect;
-    const float radius = static_cast<float>(px(6));
+    const double radius = px(6);
     const bool  hot    = enabled && hot_ == target, down = enabled && pressed_ == target;
 
     c.fillRound(r, radius, mix(theme_.canvas, theme_.ink, down ? 0.16 : hot ? 0.08 : 0.0));
-    c.strokeRound(r, radius, static_cast<float>(px(1)),
+    c.strokeRound(r, radius, px(1),
                   !enabled ? theme_.line : hot ? theme_.ink : theme_.edge);
 
     const COLORREF ink = enabled ? theme_.ink : mix(theme_.canvas, theme_.muted, 0.6);
     RECT text = r;
     UINT align = DT_CENTER;
     if (target.part == Part::Add) {
-        const float cx = r.left + px(20) + 0.5f, cy = (r.top + r.bottom) / 2 + 0.5f, arm = static_cast<float>(px(5));
-        const float width = 1.5f * dpi_ / 96.0f;
+        const double cx = r.left + px(20) + 0.5, cy = (r.top + r.bottom) / 2 + 0.5, arm = px(5);
+        const double width = 1.5 * dpi_ / 96.0;
         c.line(cx - arm, cy, cx + arm, cy, width, ink);
         c.line(cx, cy - arm, cx, cy + arm, width, ink);
         text.left += px(34);
@@ -674,19 +674,19 @@ void App::paintButton(Canvas& c, const Target& target, const std::wstring& label
 // A small mouse with the given button filled in.
 void App::paintMouseGlyph(Canvas& c, int x, int cy, int button, COLORREF color) {
     const RECT  body  = { x, cy - px(8), x + px(12), cy + px(8) };
-    const float width = 1.5f * dpi_ / 96.0f;
+    const double width = 1.5 * dpi_ / 96.0;
     if (button == 2) {
-        c.line(x + px(6), static_cast<float>(cy - px(4)), x + px(6), static_cast<float>(cy - px(1)),
-               width * 1.5f, color);
+        c.line(x + px(6), cy - px(4), x + px(6), cy - px(1),
+               width * 1.5, color);
     } else {
         const int left = button == 0 ? body.left : x + px(6);
-        c.fillTopCorner({ left, body.top, left + px(6), cy }, static_cast<float>(px(6)), button == 0, color);
+        c.fillTopCorner({ left, body.top, left + px(6), cy }, px(6), button == 0, color);
     }
-    c.strokeRound(body, static_cast<float>(px(6)), width, color);
+    c.strokeRound(body, px(6), width, color);
 }
 
 void App::paintCapturePanel(Canvas& c) {
-    c.fillRound(panel_, static_cast<float>(px(8)), theme_.surface);
+    c.fillRound(panel_, px(8), theme_.surface);
 
     const bool bind = capture_ == Capture::Bind;
     const int  left = panel_.left + px(16), right = find({ Part::CancelCapture, {} })->rect.left - px(12);
@@ -719,9 +719,9 @@ void App::paintToggleRow(Canvas& c) {
     paintButton(c, { Part::ChangeToggle, {} }, L"Change");
 }
 
-void App::paintFocus(Canvas& c, const Target& target, const RECT& r, float radius, COLORREF color) {
+void App::paintFocus(Canvas& c, const Target& target, const RECT& r, double radius, COLORREF color) {
     if (!showFocus_ || focus_ != target) return;
-    c.strokeRound(inset(r, -px(4)), radius + px(4), static_cast<float>(px(2)), color);
+    c.strokeRound(inset(r, -px(4)), radius + px(4), px(2), color);
 }
 
 // Interaction
