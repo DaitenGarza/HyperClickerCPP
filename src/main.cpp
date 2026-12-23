@@ -8,6 +8,7 @@
 #include "InputSimulator.h"
 #include "KeyMap.h"
 #include "MacroEngine.h"
+#include "version.h"
 
 #include <windows.h>
 #include <mmsystem.h>

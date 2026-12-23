@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.15)
 project(HyperClickerCPP
     VERSION 1.1.0
     DESCRIPTION "Repeats a key or mouse button for as long as you hold it"
-    LANGUAGES CXX
+    LANGUAGES CXX RC
 )
 
 if(NOT WIN32)
@@ -35,7 +35,6 @@ target_compile_definitions(hyperclicker_core PUBLIC
     NOMINMAX
     WIN32_LEAN_AND_MEAN
     WINVER=0x0A00 _WIN32_WINNT=0x0A00
-    HC_VERSION="${PROJECT_VERSION}"
 )
 if(MSVC)
     target_compile_options(hyperclicker_core PUBLIC
@@ -50,14 +49,32 @@ else()
     target_link_options(hyperclicker_core PUBLIC -static $<$<CONFIG:Release>:-s>)
 endif()
 
-add_executable(HyperClickerCPP src/main.cpp)
-target_link_libraries(HyperClickerCPP PRIVATE hyperclicker_core)
+# Icon, version details and manifest.
+configure_file(src/version.h.in version.h @ONLY)
 
-add_executable(HyperClickerGUI WIN32 src/gui_main.cpp)
-target_link_libraries(HyperClickerGUI PRIVATE hyperclicker_core gdi32 comctl32 dwmapi)
+add_executable(HyperClickerCPP
+    src/main.cpp
+    src/app.rc
+)
+
+add_executable(HyperClickerGUI WIN32
+    src/Canvas.cpp
+    src/Theme.cpp
+    src/gui_main.cpp
+    src/app.rc
+)
+target_link_libraries(HyperClickerGUI PRIVATE advapi32 dwmapi gdi32 gdiplus)
 if(MINGW)
     target_link_options(HyperClickerGUI PRIVATE -municode)
 endif()
+
+foreach(target HyperClickerCPP HyperClickerGUI)
+    target_link_libraries(${target} PRIVATE hyperclicker_core)
+    target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    if(MSVC)
+        target_link_options(${target} PRIVATE /MANIFEST:NO)   # app.rc has ours
+    endif()
+endforeach()
 
 set_target_properties(HyperClickerCPP HyperClickerGUI PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY         "${CMAKE_BINARY_DIR}/bin"

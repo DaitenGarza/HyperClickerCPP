@@ -1,938 +1,1121 @@
 // gui_main.cpp
 //
-// Native Win32 GUI for HyperClickerCPP. Single file, no external UI
-// libraries, statically linked CRT.
+// The HyperClicker window.
 //
-//   * Uses the same MacroEngine + ConfigManager as the console build.
-//   * Custom-painted dark theme (Catppuccin Mocha).
-//   * Two sliders for press/release ms; CPS shown as a derived value.
-//   * Modal "press any key" dialog for adding binds and changing the
-//     toggle hotkey.
-//   * Engine state changes (toggle on/off) are marshalled to the UI
-//     thread via PostMessage so the hook thread never touches the GUI.
+// Everything is drawn by hand on one window. layout() decides where things go
+// and records the interactive ones as Controls; paint(), the mouse and the
+// keyboard all work from that list.
+//
+// Engine callbacks arrive on the hook thread. They only post a message, and
+// the UI thread reads the engine's state when it gets there.
 
-#include <windows.h>
-#include <windowsx.h>      // GET_X_LPARAM / GET_Y_LPARAM
-#include <commctrl.h>
-#include <dwmapi.h>
-#include <mmsystem.h>
-
+#include "Canvas.h"
 #include "ConfigManager.h"
 #include "KeyMap.h"
 #include "MacroEngine.h"
+#include "Theme.h"
+#include "resource.h"
 
-#include <atomic>
+#include <windows.h>
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <mmsystem.h>
+
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
-#include <functional>
-#include <mutex>
+#include <iterator>
 #include <string>
-#include <thread>
+#include <utility>
 #include <vector>
 
-#pragma comment(lib, "comctl32.lib")
-#pragma comment(lib, "dwmapi.lib")
-#pragma comment(lib, "winmm.lib")
-// Ask Windows for visual-style v6 common controls. Without this, sliders
-// and buttons get the Win 95 look even on Windows 11.
-#pragma comment(linker, "\"/manifestdependency:type='win32' "                  \
-                          "name='Microsoft.Windows.Common-Controls' "          \
-                          "version='6.0.0.0' processorArchitecture='*' "       \
-                          "publicKeyToken='6595b64144ccf1df' language='*'\"")
+namespace {
 
-// ─── Colors (Catppuccin Mocha) ────────────────────────────────────
-static constexpr COLORREF COL_BG       = RGB(0x1E, 0x1E, 0x2E);
-static constexpr COLORREF COL_CARD     = RGB(0x31, 0x32, 0x44);
-static constexpr COLORREF COL_BTN      = RGB(0x45, 0x47, 0x5A);
-static constexpr COLORREF COL_BTN_HV   = RGB(0x58, 0x5B, 0x70);
-static constexpr COLORREF COL_BTN_PR   = RGB(0x35, 0x37, 0x4A);
-static constexpr COLORREF COL_FG       = RGB(0xCD, 0xD6, 0xF4);
-static constexpr COLORREF COL_FG_DIM   = RGB(0x6C, 0x70, 0x86);
-static constexpr COLORREF COL_ACCENT   = RGB(0x89, 0xB4, 0xFA);
-static constexpr COLORREF COL_GREEN    = RGB(0xA6, 0xE3, 0xA1);
-static constexpr COLORREF COL_GREEN_BG = RGB(0x2D, 0x5A, 0x27);
-static constexpr COLORREF COL_RED      = RGB(0xF3, 0x8B, 0xA8);
-static constexpr COLORREF COL_RED_BG   = RGB(0x5A, 0x27, 0x27);
-static constexpr COLORREF COL_YELLOW   = RGB(0xF9, 0xE2, 0xAF);
+constexpr UINT WM_APP_ENGINE_CHANGED = WM_APP + 1;
+constexpr UINT WM_APP_KEY_CAPTURED   = WM_APP + 2;   // wParam: vk, lParam: capture number
 
-// ─── Custom window messages (UI thread only) ──────────────────────
-static constexpr UINT WM_APP_TOGGLE_STATE = WM_APP + 1;   // wParam: 1=on, 0=off
+constexpr UINT_PTR TIMER_ANIMATE = 1;
+constexpr UINT_PTR TIMER_SAVE    = 2;
 
-// ─── Window IDs / IDs for custom widgets ──────────────────────────
-enum {
-    ID_FIRST = 1000,
-    ID_BTN_CHANGE_HK,
-    ID_SLIDER_PRESS,
-    ID_SLIDER_RELEASE,
-    ID_BTN_ADD_KEY,
-    ID_BTN_ADD_MOUSE,
-    ID_BTN_ACTIVATE,
-    ID_KEY_ROW_BASE = 2000,    // key-row remove buttons numbered from here
+constexpr ULONGLONG SWITCH_MS     = 180;
+constexpr UINT      SAVE_DELAY_MS = 400;
+
+// Sizes are in 96-DPI pixels; App::px() scales them. Spacing steps by 4 or 8.
+constexpr int WIDTH      = 440;
+constexpr int MARGIN     = 24;
+constexpr int CAP_HEIGHT = 36;
+constexpr int CAP_GAP    = 8;
+constexpr int MAX_CAP_ROWS = 6;
+
+enum class Part {
+    None, Switch, PressSlider, ReleaseSlider, Cap, CapRemove, Add,
+    PickLeft, PickRight, PickMiddle, CancelCapture, ChangeToggle,
 };
 
-// ─── Globals ──────────────────────────────────────────────────────
-static MacroEngine* g_engine     = nullptr;
-static HWND         g_hwnd       = nullptr;
-static HFONT        g_font       = nullptr;
-static HFONT        g_fontBold   = nullptr;
-static HFONT        g_fontTitle  = nullptr;
-static HFONT        g_fontSmall  = nullptr;
-static std::filesystem::path g_cfgPath;
+struct Target {
+    Part        part = Part::None;
+    std::string bindId;            // Cap and CapRemove only
 
-// Captured at window creation; used for layout.
-static int g_dpi = 96;
-static int dp(int v) { return MulDiv(v, g_dpi, 96); }
-
-// Layout state — recomputed whenever the bind list changes.
-struct KeyRowLayout {
-    std::string id;
-    std::string display;
-    bool        isMouse;
-    RECT        rowRect;       // background card
-    RECT        removeRect;    // remove button
-    bool        removeHover  = false;
-    bool        removePressed= false;
+    bool operator==(const Target& o) const { return part == o.part && bindId == o.bindId; }
+    bool operator!=(const Target& o) const { return !(*this == o); }
 };
-static std::vector<KeyRowLayout> g_keyRows;
 
-// State for the four custom buttons.
-struct ButtonState { RECT rect{}; bool hover=false; bool pressed=false; };
-static ButtonState g_btnChangeHK;
-static ButtonState g_btnAddKey;
-static ButtonState g_btnAddMouse;
-static ButtonState g_btnActivate;
-
-// Slider state.
-struct SliderState {
-    RECT rect{};
-    int  value = 5;
-    int  minV  = 1;
-    int  maxV  = 100;
-    bool dragging = false;
+struct Control {
+    Target target;
+    RECT   rect;
+    bool   focusable = true;
 };
-static SliderState g_sliderPress;
-static SliderState g_sliderRelease;
 
-// "Press a key" dialog state.
-struct CaptureRequest {
-    bool  active = false;
-    bool  forToggleKey = false;       // false → adding a bind
-    HWND  dlg = nullptr;
-};
-static CaptureRequest g_capture;
-static std::thread    g_captureThread;
+enum class Capture { None, Bind, Toggle };
 
-// ═════════════════════════════════════════════════════════════════
-//  Helpers
-// ═════════════════════════════════════════════════════════════════
-
-static std::wstring toWide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    std::wstring out(n, 0);
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), n);
+std::wstring widen(const std::string& s) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
     return out;
 }
 
-static void fillRect(HDC hdc, RECT r, COLORREF c) {
-    HBRUSH br = CreateSolidBrush(c);
-    FillRect(hdc, &r, br);
-    DeleteObject(br);
+std::wstring formatMs(int ms) {
+    return ms >= 1000 && ms % 1000 == 0 ? std::to_wstring(ms / 1000) + L" s"
+                                        : std::to_wstring(ms) + L" ms";
 }
 
-// Rounded rect helper. Roundness is in unscaled px.
-static void fillRoundRect(HDC hdc, RECT r, int radius, COLORREF c) {
-    HBRUSH br = CreateSolidBrush(c);
-    HPEN pen  = CreatePen(PS_NULL, 0, 0);
-    HGDIOBJ ob = SelectObject(hdc, br);
-    HGDIOBJ op = SelectObject(hdc, pen);
-    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    DeleteObject(br);
-    DeleteObject(pen);
+// Whole numbers from 10 up; one decimal below that, where it matters.
+std::wstring formatRate(double perSecond) {
+    const long tenths = std::lround(perSecond * 10.0);
+    if (tenths >= 100) return std::to_wstring(std::lround(perSecond));
+    std::wstring out = std::to_wstring(tenths / 10);
+    if (tenths % 10) out += L"." + std::to_wstring(tenths % 10);
+    return out;
 }
 
-static void drawText(HDC hdc, const std::wstring& s, RECT r, HFONT font,
-                     COLORREF color, UINT flags = DT_SINGLELINE | DT_VCENTER) {
-    HGDIOBJ old = SelectObject(hdc, font);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, color);
-    DrawTextW(hdc, s.c_str(), (int)s.size(), &r, flags);
-    SelectObject(hdc, old);
+int  widthOf(const RECT& r)  { return r.right - r.left; }
+int  heightOf(const RECT& r) { return r.bottom - r.top; }
+bool contains(const RECT& r, POINT p) { return PtInRect(&r, p) != FALSE; }
+
+RECT inset(const RECT& r, int by) {
+    return { r.left + by, r.top + by, r.right - by, r.bottom - by };
 }
 
-static bool ptInRect(POINT p, const RECT& r) {
-    return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+// Slider position (0..1) <-> milliseconds. Logarithmic, because 5 ms against
+// 10 ms matters far more than 400 against 405.
+double msToPosition(int ms) {
+    return std::log(static_cast<double>(ms)) / std::log(static_cast<double>(MacroEngine::MAX_MS));
+}
+int positionToMs(double pos) {
+    const double ms = std::exp(std::clamp(pos, 0.0, 1.0) * std::log(static_cast<double>(MacroEngine::MAX_MS)));
+    return std::clamp(static_cast<int>(std::lround(ms)), MacroEngine::MIN_MS, MacroEngine::MAX_MS);
 }
 
-// ═════════════════════════════════════════════════════════════════
-//  Layout
-// ═════════════════════════════════════════════════════════════════
+class App {
+public:
+    bool init(HINSTANCE instance, int show);
+    int  run();
 
-// All numbers are in unscaled (96-DPI) pixels — dp() scales at use.
-constexpr int WIN_W   = 460;
-constexpr int WIN_H   = 700;
-constexpr int PAD     = 18;
+private:
+    static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT handle(UINT msg, WPARAM wp, LPARAM lp);
 
-static void recalcKeyRowLayout() {
-    g_keyRows.clear();
-    if (!g_engine) return;
+    int  px(int v) const { return MulDiv(v, dpi_, 96); }
+    void createFonts();
+    void destroyFonts();
+    void applyTheme();
 
-    auto binds = g_engine->getBinds();
-    int y = 0; // filled in below; rows are positioned in WM_PAINT layout pass
-    (void)y;
+    void layout();
+    int  layoutCaps(HDC dc, int top);
+    int  layoutCapturePanel(int top, bool withMouseButtons);
+    void layoutToggleRow(HDC dc, int top);
+    void fitWindow();
+    void scrollCapsTo(int offset);
 
-    for (const auto& b : binds) {
-        KeyRowLayout row;
-        row.id      = b.id;
-        row.display = b.displayName;
-        row.isMouse = b.isMouse;
-        g_keyRows.push_back(std::move(row));
+    void paint(HDC dc);
+    void paintBand(Canvas& c);
+    void paintRate(Canvas& c, HDC dc);
+    void paintTrace(Canvas& c);
+    void paintSlider(Canvas& c, const Target& target, const std::wstring& label, int ms);
+    void paintCaps(Canvas& c);
+    void paintCap(Canvas& c, const KeyBind& bind);
+    void paintCapturePanel(Canvas& c);
+    void paintToggleRow(Canvas& c);
+    void paintKeycap(Canvas& c, const RECT& r, bool live);
+    void paintButton(Canvas& c, const Target& target, const std::wstring& label, bool enabled = true);
+    void paintMouseGlyph(Canvas& c, int x, int cy, int button, COLORREF color);
+    void paintFocus(Canvas& c, const Target& target, const RECT& r, float radius, COLORREF color);
+
+    const Control* find(const Target& target) const;
+    Target hitTest(POINT p) const;
+    void setHot(const Target& target);
+    void moveFocus(int step);
+    void activate(const Target& target);
+    bool onKeyDown(WPARAM vk, LPARAM lp);
+    void dragSlider(int x);
+    void nudgeSlider(int delta);
+
+    void beginCapture(Capture mode);
+    void endCapture();
+    void onCaptured(WORD vk);
+    void addBind(const KeyBind& bind);
+    void removeBind(std::string id);
+    bool hasBind(const std::string& id) const;
+
+    void onEngineChanged();
+    void tickAnimation();
+    void scheduleSave();
+    void save();
+    void changed() { layout(); InvalidateRect(hwnd_, nullptr, FALSE); }
+    void repaint() { InvalidateRect(hwnd_, nullptr, FALSE); }
+
+    MacroEngine           engine_;
+    std::filesystem::path configPath_;
+    bool                  saveFailed_ = false;
+
+    HWND  hwnd_ = nullptr;
+    int   dpi_  = 96;
+    Theme theme_{};
+    HFONT body_ = nullptr, strong_ = nullptr, small_ = nullptr, title_ = nullptr, rate_ = nullptr;
+
+    // Engine state as last seen by the UI thread.
+    std::vector<KeyBind>     binds_;
+    std::vector<std::string> firing_;
+    bool                     on_ = false;
+
+    // The switch, from 0 (off) to 1 (on).
+    double    switchPos_   = 0.0;
+    double    switchFrom_  = 0.0;
+    ULONGLONG switchStart_ = 0;
+
+    // Layout results.
+    std::vector<Control> controls_;
+    RECT band_{}, rateRow_{}, trace_{}, axis_{}, keysHeading_{}, capsView_{},
+         panel_{}, toggleRow_{}, toggleCap_{}, notice_{};
+    int  rule1_ = 0, rule2_ = 0, height_ = 0;
+    int  capsScroll_ = 0, capsContent_ = 0;
+
+    // Interaction.
+    Target hot_, pressed_, focus_{ Part::Switch, {} };
+    bool   showFocus_     = false;
+    bool   trackingLeave_ = false;
+
+    Capture      capture_       = Capture::None;
+    int          captureNumber_ = 0;
+    std::wstring captureError_;
+    bool         ignoreKeysUntilUp_ = false;
+};
+
+// Setup
+
+bool App::init(HINSTANCE instance, int show) {
+    engine_.setToggleCallback([this](bool) { PostMessageW(hwnd_, WM_APP_ENGINE_CHANGED, 0, 0); });
+    engine_.setFiringCallback([this] { PostMessageW(hwnd_, WM_APP_ENGINE_CHANGED, 0, 0); });
+
+    // First run: bind Space so there is something to try.
+    configPath_ = ConfigManager::defaultPath();
+    if (!ConfigManager::load(configPath_, engine_)) {
+        engine_.addBind(KeyBind::makeKeyboard(VK_SPACE));
     }
-}
-
-// Compute the row card + remove-button rectangles for the current frame.
-// Called from WM_PAINT after we know the area available for the list.
-static void layoutKeyRows(int x, int y, int width) {
-    const int rowH    = dp(34);
-    const int rowGap  = dp(4);
-    const int btnSize = dp(24);
-    const int btnPad  = dp(6);
-
-    for (auto& row : g_keyRows) {
-        row.rowRect    = { x, y, x + width, y + rowH };
-        row.removeRect = {
-            row.rowRect.right - btnSize - btnPad,
-            row.rowRect.top + (rowH - btnSize) / 2,
-            row.rowRect.right - btnPad,
-            row.rowRect.top + (rowH + btnSize) / 2,
-        };
-        y += rowH + rowGap;
-    }
-}
-
-static int  keyRowsTotalHeight() {
-    if (g_keyRows.empty()) return dp(40);
-    const int rowH   = dp(34);
-    const int rowGap = dp(4);
-    return (int)g_keyRows.size() * rowH + ((int)g_keyRows.size() - 1) * rowGap;
-}
-
-// ═════════════════════════════════════════════════════════════════
-//  Slider helpers
-// ═════════════════════════════════════════════════════════════════
-
-static int sliderValueAt(const SliderState& s, int x) {
-    int w = s.rect.right - s.rect.left;
-    if (w <= 0) return s.value;
-    int rel = x - s.rect.left;
-    if (rel < 0) rel = 0;
-    if (rel > w) rel = w;
-    return s.minV + (rel * (s.maxV - s.minV) + w / 2) / w;
-}
-
-static void drawSlider(HDC hdc, const SliderState& s, COLORREF accent) {
-    const int trackH = dp(6);
-    RECT track = {
-        s.rect.left,
-        s.rect.top + (s.rect.bottom - s.rect.top - trackH) / 2,
-        s.rect.right,
-        s.rect.top + (s.rect.bottom - s.rect.top + trackH) / 2,
-    };
-    fillRoundRect(hdc, track, dp(3), COL_BTN);
-
-    // Filled portion
-    int w = s.rect.right - s.rect.left;
-    int filled = (s.value - s.minV) * w / (s.maxV - s.minV);
-    RECT fillRect = track;
-    fillRect.right = fillRect.left + filled;
-    if (fillRect.right > fillRect.left) {
-        fillRoundRect(hdc, fillRect, dp(3), accent);
-    }
-
-    // Thumb
-    int thumbR = dp(8);
-    int thumbX = s.rect.left + filled;
-    int thumbY = (s.rect.top + s.rect.bottom) / 2;
-    RECT thumb = { thumbX - thumbR, thumbY - thumbR,
-                   thumbX + thumbR, thumbY + thumbR };
-    fillRoundRect(hdc, thumb, thumbR, accent);
-}
-
-// ═════════════════════════════════════════════════════════════════
-//  Drawing the whole window
-// ═════════════════════════════════════════════════════════════════
-
-static std::wstring statusText() {
-    if (!g_engine) return L"";
-    bool active = g_engine->active.load();
-    WORD vk = g_engine->getToggleVk();
-    auto hk = toWide(KeyMap::vkToDisplayName(vk));
-    return (active ? L"Press " : L"Press ") + hk +
-           (active ? L" to deactivate" : L" to activate");
-}
-
-static void paintWindow(HWND hwnd, HDC hdc) {
-    RECT cr;
-    GetClientRect(hwnd, &cr);
-    fillRect(hdc, cr, COL_BG);
-
-    int y = dp(PAD);
-
-    // ── Title row ─────────────────────────────────────────────
-    {
-        RECT title = { dp(PAD), y, cr.right - dp(PAD), y + dp(40) };
-        drawText(hdc, L"HYPERCLICKER", title, g_fontTitle, COL_FG);
-
-        // Status pill on the right
-        bool on = g_engine->active.load();
-        std::wstring badge = on ? L"  ON  " : L"  OFF  ";
-        SIZE sz = {};
-        HGDIOBJ old = SelectObject(hdc, g_fontBold);
-        GetTextExtentPoint32W(hdc, badge.c_str(), (int)badge.size(), &sz);
-        SelectObject(hdc, old);
-        int padX = dp(10), padY = dp(4);
-        RECT pill = {
-            title.right - sz.cx - padX * 2,
-            title.top + (dp(40) - sz.cy - padY * 2) / 2,
-            title.right,
-            title.top + (dp(40) + sz.cy + padY * 2) / 2,
-        };
-        fillRoundRect(hdc, pill, dp(8), on ? COL_GREEN : COL_BTN);
-        drawText(hdc, badge, pill, g_fontBold,
-                 on ? COL_BG : COL_FG_DIM,
-                 DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-
-        y += dp(40) + dp(12);
-    }
-
-    // ── Status card ───────────────────────────────────────────
-    {
-        RECT card = { dp(PAD), y, cr.right - dp(PAD), y + dp(110) };
-        fillRoundRect(hdc, card, dp(8), COL_CARD);
-
-        bool on = g_engine->active.load();
-
-        // Big dot
-        const int dotSize = dp(40);
-        RECT dot = {
-            (cr.right - dotSize) / 2,
-            card.top + dp(14),
-            (cr.right + dotSize) / 2,
-            card.top + dp(14) + dotSize,
-        };
-        SelectObject(hdc, GetStockObject(DC_BRUSH));
-        SetDCBrushColor(hdc, on ? COL_GREEN : COL_FG_DIM);
-        SelectObject(hdc, GetStockObject(NULL_PEN));
-        Ellipse(hdc, dot.left, dot.top, dot.right, dot.bottom);
-
-        RECT txt = card;
-        txt.top = card.top + dp(64);
-        drawText(hdc, statusText(), txt, g_font,
-                 on ? COL_GREEN : COL_FG_DIM,
-                 DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-
-        y = card.bottom + dp(10);
-    }
-
-    // ── Toggle hotkey card ────────────────────────────────────
-    {
-        RECT card = { dp(PAD), y, cr.right - dp(PAD), y + dp(74) };
-        fillRoundRect(hdc, card, dp(8), COL_CARD);
-
-        RECT lab = { card.left + dp(14), card.top + dp(8),
-                     card.right, card.top + dp(28) };
-        drawText(hdc, L"Toggle Hotkey", lab, g_fontBold, COL_FG);
-
-        // Hotkey "chip"
-        std::wstring hkText = toWide(KeyMap::vkToDisplayName(g_engine->getToggleVk()));
-        SIZE sz = {};
-        HGDIOBJ old = SelectObject(hdc, g_font);
-        GetTextExtentPoint32W(hdc, hkText.c_str(), (int)hkText.size(), &sz);
-        SelectObject(hdc, old);
-        const int chipPadX = dp(14), chipPadY = dp(4);
-        RECT chip = {
-            card.left + dp(14),
-            card.top + dp(36),
-            card.left + dp(14) + sz.cx + chipPadX * 2,
-            card.top + dp(36) + sz.cy + chipPadY * 2,
-        };
-        fillRoundRect(hdc, chip, dp(6), COL_BTN);
-        drawText(hdc, hkText, chip, g_font, COL_ACCENT,
-                 DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-
-        // Change button
-        const int btnW = dp(80), btnH = dp(28);
-        g_btnChangeHK.rect = {
-            card.right - dp(14) - btnW,
-            chip.top,
-            card.right - dp(14),
-            chip.top + btnH,
-        };
-        COLORREF bg = g_btnChangeHK.pressed ? COL_BTN_PR :
-                      g_btnChangeHK.hover   ? COL_BTN_HV : COL_BTN;
-        fillRoundRect(hdc, g_btnChangeHK.rect, dp(6), bg);
-        drawText(hdc, L"Change", g_btnChangeHK.rect, g_font, COL_FG,
-                 DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-
-        y = card.bottom + dp(10);
-    }
-
-    // ── Speed card (two sliders + derived CPS) ────────────────
-    {
-        RECT card = { dp(PAD), y, cr.right - dp(PAD), y + dp(150) };
-        fillRoundRect(hdc, card, dp(8), COL_CARD);
-
-        RECT lab = { card.left + dp(14), card.top + dp(8),
-                     card.right, card.top + dp(28) };
-        drawText(hdc, L"Click Speed", lab, g_fontBold, COL_FG);
-
-        // CPS readout (right-aligned in header)
-        std::wstring cps = L"~" + std::to_wstring(g_engine->getCps()) + L" CPS";
-        drawText(hdc, cps, lab, g_font, COL_ACCENT,
-                 DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_RIGHT);
-
-        // Press slider
-        {
-            RECT sublab = { card.left + dp(14), card.top + dp(34),
-                            card.right, card.top + dp(52) };
-            std::wstring s = L"Press: " + std::to_wstring(g_engine->pressMs.load()) + L" ms";
-            drawText(hdc, s, sublab, g_font, COL_FG_DIM);
-
-            g_sliderPress.rect = { card.left + dp(14), card.top + dp(56),
-                                   card.right - dp(14), card.top + dp(74) };
-            g_sliderPress.value = g_engine->pressMs.load();
-            drawSlider(hdc, g_sliderPress, COL_ACCENT);
-        }
-
-        // Release slider
-        {
-            RECT sublab = { card.left + dp(14), card.top + dp(82),
-                            card.right, card.top + dp(100) };
-            std::wstring s = L"Release: " + std::to_wstring(g_engine->releaseMs.load()) + L" ms";
-            drawText(hdc, s, sublab, g_font, COL_FG_DIM);
-
-            g_sliderRelease.rect = { card.left + dp(14), card.top + dp(104),
-                                     card.right - dp(14), card.top + dp(122) };
-            g_sliderRelease.value = g_engine->releaseMs.load();
-            drawSlider(hdc, g_sliderRelease, COL_YELLOW);
-        }
-
-        y = card.bottom + dp(10);
-    }
-
-    // ── Bound keys section ────────────────────────────────────
-    {
-        RECT lab = { dp(PAD), y, cr.right - dp(PAD), y + dp(20) };
-        drawText(hdc, L"Rapid-Fire Keys", lab, g_fontBold, COL_FG);
-        y += dp(24);
-
-        if (g_keyRows.empty()) {
-            RECT card = { dp(PAD), y, cr.right - dp(PAD), y + dp(40) };
-            fillRoundRect(hdc, card, dp(6), COL_CARD);
-            drawText(hdc, L"(none — click + Add Key below)",
-                     card, g_font, COL_FG_DIM,
-                     DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-            y = card.bottom;
-        } else {
-            layoutKeyRows(dp(PAD), y, cr.right - dp(PAD * 2));
-            for (const auto& row : g_keyRows) {
-                fillRoundRect(hdc, row.rowRect, dp(6), COL_CARD);
-
-                // Type chip ("KB" / "MS")
-                std::wstring chip = row.isMouse ? L"MS" : L"KB";
-                COLORREF chipFg   = row.isMouse ? COL_YELLOW : COL_ACCENT;
-                RECT chipRect = {
-                    row.rowRect.left + dp(8),
-                    row.rowRect.top  + dp(7),
-                    row.rowRect.left + dp(40),
-                    row.rowRect.top  + dp(27),
-                };
-                fillRoundRect(hdc, chipRect, dp(4), COL_BTN);
-                drawText(hdc, chip, chipRect, g_fontSmall, chipFg,
-                         DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-
-                // Display name
-                RECT name = {
-                    chipRect.right + dp(8),
-                    row.rowRect.top,
-                    row.rowRect.right - dp(36),
-                    row.rowRect.bottom,
-                };
-                drawText(hdc, toWide(row.display), name, g_font, COL_FG);
-
-                // Remove button
-                COLORREF bg = row.removePressed ? COL_RED_BG :
-                              row.removeHover   ? COL_RED    : COL_CARD;
-                COLORREF fg = row.removeHover   ? COL_BG     : COL_RED;
-                fillRoundRect(hdc, row.removeRect, dp(4), bg);
-                drawText(hdc, L"X", row.removeRect, g_fontBold, fg,
-                         DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-            }
-            y += keyRowsTotalHeight();
-        }
-        y += dp(10);
-    }
-
-    // ── Add Key / Add Mouse buttons ──────────────────────────
-    {
-        const int btnH = dp(34);
-        int half = (cr.right - dp(PAD * 2) - dp(8)) / 2;
-        g_btnAddKey.rect   = { dp(PAD),                         y, dp(PAD) + half,                y + btnH };
-        g_btnAddMouse.rect = { cr.right - dp(PAD) - half,       y, cr.right - dp(PAD),            y + btnH };
-
-        for (auto* b : { &g_btnAddKey, &g_btnAddMouse }) {
-            COLORREF bg = b->pressed ? COL_BTN_PR :
-                          b->hover   ? COL_BTN_HV : COL_BTN;
-            fillRoundRect(hdc, b->rect, dp(6), bg);
-        }
-        drawText(hdc, L"+ Add Key",   g_btnAddKey.rect,   g_font, COL_FG,
-                 DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-        drawText(hdc, L"+ Add Mouse", g_btnAddMouse.rect, g_font, COL_FG,
-                 DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-
-        y += btnH + dp(14);
-    }
-
-    // ── Big activate button ──────────────────────────────────
-    {
-        bool on = g_engine->active.load();
-        const int btnH = dp(50);
-        g_btnActivate.rect = { dp(PAD), y, cr.right - dp(PAD), y + btnH };
-        COLORREF baseBg = on ? COL_RED_BG : COL_GREEN_BG;
-        COLORREF baseFg = on ? COL_RED    : COL_GREEN;
-        COLORREF bg = baseBg;
-        if (g_btnActivate.pressed) {
-            bg = RGB(GetRValue(baseBg)*4/5, GetGValue(baseBg)*4/5, GetBValue(baseBg)*4/5);
-        } else if (g_btnActivate.hover) {
-            bg = RGB(GetRValue(baseBg) + (255-GetRValue(baseBg))/8,
-                     GetGValue(baseBg) + (255-GetGValue(baseBg))/8,
-                     GetBValue(baseBg) + (255-GetBValue(baseBg))/8);
-        }
-        fillRoundRect(hdc, g_btnActivate.rect, dp(8), bg);
-        drawText(hdc, on ? L"DEACTIVATE" : L"ACTIVATE",
-                 g_btnActivate.rect, g_fontTitle, baseFg,
-                 DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-    }
-}
-
-// ═════════════════════════════════════════════════════════════════
-//  Capture dialog ("Press a key…")
-// ═════════════════════════════════════════════════════════════════
-
-static LRESULT CALLBACK CaptureDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hwnd, &ps);
-            RECT cr; GetClientRect(hwnd, &cr);
-            fillRect(hdc, cr, COL_BG);
-            std::wstring t = g_capture.forToggleKey
-                             ? L"Press the new toggle key…"
-                             : L"Press any key to bind…";
-            drawText(hdc, t, cr, g_fontTitle, COL_FG,
-                     DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        case WM_CLOSE:
-            g_engine->cancelCapture();
-            DestroyWindow(hwnd);
-            return 0;
-        case WM_DESTROY:
-            g_capture.dlg = nullptr;
-            return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-static void registerCaptureClass(HINSTANCE hi) {
-    static bool done = false;
-    if (done) return; done = true;
-
-    WNDCLASSEXW wc = { sizeof(wc) };
-    wc.lpfnWndProc   = CaptureDlgProc;
-    wc.hInstance     = hi;
-    wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr;   // we paint everything ourselves
-    wc.lpszClassName = L"HyperClickerCaptureDlg";
-    RegisterClassExW(&wc);
-}
-
-static void openCaptureDialog(bool forToggleKey) {
-    if (g_capture.active) return;
-    g_capture.active       = true;
-    g_capture.forToggleKey = forToggleKey;
-
-    HINSTANCE hi = GetModuleHandleW(nullptr);
-    registerCaptureClass(hi);
-
-    int w = dp(360), h = dp(140);
-    RECT pr; GetWindowRect(g_hwnd, &pr);
-    int x = pr.left + ((pr.right - pr.left) - w) / 2;
-    int y = pr.top  + ((pr.bottom - pr.top) - h) / 2;
-
-    g_capture.dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
-        L"HyperClickerCaptureDlg",
-        forToggleKey ? L"Change Toggle Key" : L"Add Key",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        x, y, w, h,
-        g_hwnd, nullptr, hi, nullptr);
-
-    // Dark titlebar (best-effort).
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(g_capture.dlg, /*DWMWA_USE_IMMERSIVE_DARK_MODE*/ 20,
-                          &dark, sizeof(dark));
-
-    EnableWindow(g_hwnd, FALSE);
-    ShowWindow(g_capture.dlg, SW_SHOW);
-
-    // Worker thread blocks on engine.captureNextKey() and re-enables the
-    // main window when done. Using a thread keeps the UI responsive (the
-    // dialog can still be closed via X while waiting).
-    if (g_captureThread.joinable()) g_captureThread.join();
-    g_captureThread = std::thread([forToggleKey] {
-        WORD vk = g_engine->captureNextKey(10000);
-        // Marshal back to UI thread
-        PostMessageW(g_hwnd, WM_APP + 99, vk, forToggleKey ? 1 : 0);
-    });
-}
-
-static void onCaptureComplete(WORD vk, bool forToggleKey) {
-    g_capture.active = false;
-    if (g_capture.dlg) {
-        DestroyWindow(g_capture.dlg);
-        g_capture.dlg = nullptr;
-    }
-    EnableWindow(g_hwnd, TRUE);
-    SetForegroundWindow(g_hwnd);
-
-    if (vk == 0) return;   // cancelled / timeout
-
-    if (forToggleKey) {
-        g_engine->setToggleVk(vk);
-    } else {
-        if (vk == g_engine->getToggleVk()) {
-            MessageBoxW(g_hwnd, L"Cannot bind the toggle hotkey.",
-                        L"HyperClicker", MB_OK | MB_ICONWARNING);
-            return;
-        }
-        if (!g_engine->addBind(KeyBind::makeKeyboard(vk))) {
-            MessageBoxW(g_hwnd, L"That key is already bound.",
-                        L"HyperClicker", MB_OK | MB_ICONINFORMATION);
-            return;
-        }
-        recalcKeyRowLayout();
-    }
-
-    InvalidateRect(g_hwnd, nullptr, TRUE);
-    ConfigManager::save(g_cfgPath, *g_engine);
-}
-
-// ═════════════════════════════════════════════════════════════════
-//  Mouse-pick popup menu (left / right / middle)
-// ═════════════════════════════════════════════════════════════════
-static void openMousePicker(POINT screenPt) {
-    HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, 1, L"Left Click");
-    AppendMenuW(m, MF_STRING, 2, L"Right Click");
-    AppendMenuW(m, MF_STRING, 3, L"Middle Click");
-
-    int cmd = TrackPopupMenu(
-        m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
-        screenPt.x, screenPt.y, 0, g_hwnd, nullptr);
-    DestroyMenu(m);
-    if (cmd < 1 || cmd > 3) return;
-
-    int btn = cmd - 1;
-    if (!g_engine->addBind(KeyBind::makeMouse(btn))) {
-        MessageBoxW(g_hwnd, L"That mouse button is already bound.",
-                    L"HyperClicker", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    recalcKeyRowLayout();
-    InvalidateRect(g_hwnd, nullptr, TRUE);
-    ConfigManager::save(g_cfgPath, *g_engine);
-}
-
-// ═════════════════════════════════════════════════════════════════
-//  Hit testing
-// ═════════════════════════════════════════════════════════════════
-static int hitTestKeyRow(POINT p, bool& removeHit) {
-    removeHit = false;
-    for (size_t i = 0; i < g_keyRows.size(); ++i) {
-        if (ptInRect(p, g_keyRows[i].removeRect)) { removeHit = true; return (int)i; }
-        if (ptInRect(p, g_keyRows[i].rowRect))    { return (int)i; }
-    }
-    return -1;
-}
-
-// ═════════════════════════════════════════════════════════════════
-//  WndProc
-// ═════════════════════════════════════════════════════════════════
-
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    static bool draggingPress = false;
-    static bool draggingRelease = false;
-
-    auto invalidate = [&] { InvalidateRect(hwnd, nullptr, FALSE); };
-
-    switch (msg) {
-        case WM_CREATE: {
-            // Dark titlebar — Windows 10 1903+
-            BOOL dark = TRUE;
-            DwmSetWindowAttribute(hwnd, /*DWMWA_USE_IMMERSIVE_DARK_MODE*/ 20,
-                                  &dark, sizeof(dark));
-            return 0;
-        }
-
-        case WM_ERASEBKGND:
-            return 1;   // we paint the entire client area in WM_PAINT
-
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hwnd, &ps);
-            // Draw to a memory DC to avoid flicker.
-            HDC mem = CreateCompatibleDC(hdc);
-            RECT cr; GetClientRect(hwnd, &cr);
-            HBITMAP bmp = CreateCompatibleBitmap(hdc, cr.right, cr.bottom);
-            HGDIOBJ old = SelectObject(mem, bmp);
-            paintWindow(hwnd, mem);
-            BitBlt(hdc, 0, 0, cr.right, cr.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-
-        case WM_MOUSEMOVE: {
-            POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            bool dirty = false;
-
-            // Slider drag
-            if (draggingPress) {
-                int v = sliderValueAt(g_sliderPress, p.x);
-                g_engine->pressMs.store(v);
-                dirty = true;
-            }
-            if (draggingRelease) {
-                int v = sliderValueAt(g_sliderRelease, p.x);
-                g_engine->releaseMs.store(v);
-                dirty = true;
-            }
-
-            // Button hover
-            for (auto* b : { &g_btnChangeHK, &g_btnAddKey, &g_btnAddMouse, &g_btnActivate }) {
-                bool h = ptInRect(p, b->rect);
-                if (h != b->hover) { b->hover = h; dirty = true; }
-            }
-            for (auto& row : g_keyRows) {
-                bool h = ptInRect(p, row.removeRect);
-                if (h != row.removeHover) { row.removeHover = h; dirty = true; }
-            }
-            if (dirty) invalidate();
-
-            // Track-leave so hover clears when mouse exits.
-            TRACKMOUSEEVENT tm = { sizeof(tm), TME_LEAVE, hwnd, 0 };
-            TrackMouseEvent(&tm);
-            return 0;
-        }
-
-        case WM_MOUSELEAVE: {
-            for (auto* b : { &g_btnChangeHK, &g_btnAddKey, &g_btnAddMouse, &g_btnActivate }) {
-                b->hover = false;
-            }
-            for (auto& row : g_keyRows) row.removeHover = false;
-            invalidate();
-            return 0;
-        }
-
-        case WM_LBUTTONDOWN: {
-            POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            SetCapture(hwnd);
-
-            if (ptInRect(p, g_sliderPress.rect)) {
-                draggingPress = true;
-                int v = sliderValueAt(g_sliderPress, p.x);
-                g_engine->pressMs.store(v);
-                invalidate();
-                return 0;
-            }
-            if (ptInRect(p, g_sliderRelease.rect)) {
-                draggingRelease = true;
-                int v = sliderValueAt(g_sliderRelease, p.x);
-                g_engine->releaseMs.store(v);
-                invalidate();
-                return 0;
-            }
-
-            for (auto* b : { &g_btnChangeHK, &g_btnAddKey, &g_btnAddMouse, &g_btnActivate }) {
-                if (ptInRect(p, b->rect)) { b->pressed = true; invalidate(); return 0; }
-            }
-
-            bool removeHit;
-            int row = hitTestKeyRow(p, removeHit);
-            if (row >= 0 && removeHit) {
-                g_keyRows[row].removePressed = true;
-                invalidate();
-            }
-            return 0;
-        }
-
-        case WM_LBUTTONUP: {
-            POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            ReleaseCapture();
-
-            bool changedTiming = draggingPress || draggingRelease;
-            draggingPress = draggingRelease = false;
-
-            // Button click handling — fires only if release is over the
-            // same button that was pressed.
-            auto handleBtn = [&](ButtonState& b, std::function<void()> action) {
-                bool wasPressed = b.pressed;
-                b.pressed = false;
-                if (wasPressed && ptInRect(p, b.rect)) action();
-            };
-            handleBtn(g_btnChangeHK, [] { openCaptureDialog(/*forToggleKey=*/true); });
-            handleBtn(g_btnAddKey,   [] { openCaptureDialog(/*forToggleKey=*/false); });
-            handleBtn(g_btnAddMouse, [&] {
-                POINT s = { g_btnAddMouse.rect.left, g_btnAddMouse.rect.bottom };
-                ClientToScreen(hwnd, &s);
-                openMousePicker(s);
-            });
-            handleBtn(g_btnActivate, [] { g_engine->toggle(); });
-
-            // Remove-key buttons
-            for (size_t i = 0; i < g_keyRows.size(); ++i) {
-                auto& row = g_keyRows[i];
-                bool was = row.removePressed;
-                row.removePressed = false;
-                if (was && ptInRect(p, row.removeRect)) {
-                    g_engine->removeBind(row.id);
-                    recalcKeyRowLayout();
-                    ConfigManager::save(g_cfgPath, *g_engine);
-                    break;   // iterator invalidated
-                }
-            }
-
-            if (changedTiming) ConfigManager::save(g_cfgPath, *g_engine);
-            invalidate();
-            return 0;
-        }
-
-        case WM_APP_TOGGLE_STATE:
-            // Engine fired the toggle from the hook thread. Just repaint.
-            invalidate();
-            return 0;
-
-        case WM_APP + 99:    // capture worker finished
-            onCaptureComplete(static_cast<WORD>(wp), lp != 0);
-            return 0;
-
-        case WM_DESTROY:
-            PostQuitMessage(0);
-            return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-// ═════════════════════════════════════════════════════════════════
-//  WinMain
-// ═════════════════════════════════════════════════════════════════
-
-static HFONT makeFont(int pt, int weight) {
-    LOGFONTW lf = {};
-    lf.lfHeight = -MulDiv(pt, g_dpi, 72);
-    lf.lfWeight = weight;
-    lf.lfQuality = CLEARTYPE_QUALITY;
-    wcscpy_s(lf.lfFaceName, L"Segoe UI");
-    return CreateFontIndirectW(&lf);
-}
-
-int APIENTRY wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int nShow) {
-    timeBeginPeriod(1);
-
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
-    InitCommonControlsEx(&icc);
-
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-    MacroEngine engine;
-    g_engine = &engine;
-    g_cfgPath = ConfigManager::defaultPath();
-
-    if (!engine.start()) {
-        MessageBoxW(nullptr,
-            L"Failed to install Windows hooks.\n"
-            L"Try running as Administrator.",
-            L"HyperClicker — Fatal", MB_OK | MB_ICONERROR);
-        return 1;
-    }
-
-    if (!ConfigManager::load(g_cfgPath, engine) || engine.getBinds().empty()) {
-        engine.addBind(KeyBind::makeKeyboard(VK_SPACE));
-    }
-
-    // Engine notifies the UI thread on toggle changes.
-    engine.setToggleCallback([](bool /*active*/) {
-        if (g_hwnd) PostMessageW(g_hwnd, WM_APP_TOGGLE_STATE, 0, 0);
-    });
-
-    // ── Register & create the main window ─────────────────────
-    WNDCLASSEXW wc = { sizeof(wc) };
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc   = WndProc;
-    wc.hInstance     = hi;
-    wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr;
+    binds_ = engine_.getBinds();
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = &App::wndProc;
+    wc.hInstance     = instance;
+    wc.hIcon         = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP));
+    wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"HyperClickerWnd";
     RegisterClassExW(&wc);
 
-    HDC sc = GetDC(nullptr);
-    g_dpi = GetDeviceCaps(sc, LOGPIXELSX);
-    ReleaseDC(nullptr, sc);
+    hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"HyperClicker",
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                            CW_USEDEFAULT, CW_USEDEFAULT, WIDTH, WIDTH,
+                            nullptr, nullptr, instance, this);
+    if (!hwnd_) return false;
 
-    g_font      = makeFont(11, FW_NORMAL);
-    g_fontBold  = makeFont(11, FW_BOLD);
-    g_fontTitle = makeFont(18, FW_BOLD);
-    g_fontSmall = makeFont(8,  FW_BOLD);
+    dpi_ = static_cast<int>(GetDpiForWindow(hwnd_));
+    createFonts();
+    applyTheme();
+    layout();
 
-    DWORD style   = WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
-    RECT  ad      = { 0, 0, dp(WIN_W), dp(WIN_H) };
-    AdjustWindowRect(&ad, style, FALSE);
-    int   ww      = ad.right - ad.left;
-    int   wh      = ad.bottom - ad.top;
-    int   sx      = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
-    int   sy      = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT wr;
+    GetWindowRect(hwnd_, &wr);
+    SetWindowPos(hwnd_, nullptr,
+                 (mi.rcWork.left + mi.rcWork.right - widthOf(wr)) / 2,
+                 std::max(mi.rcWork.top, (mi.rcWork.top + mi.rcWork.bottom - heightOf(wr)) / 2),
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
-    g_hwnd = CreateWindowExW(0, L"HyperClickerWnd", L"HyperClicker",
-                             style, sx, sy, ww, wh,
-                             nullptr, nullptr, hi, nullptr);
-    if (!g_hwnd) return 1;
+    if (!engine_.start()) {
+        MessageBoxW(hwnd_,
+                    L"Windows refused the keyboard and mouse hooks HyperClicker relies on.\n\n"
+                    L"Security software can block them. Running HyperClicker as administrator may help.",
+                    L"HyperClicker can't start", MB_OK | MB_ICONERROR);
+        return false;
+    }
 
-    recalcKeyRowLayout();
-    ShowWindow(g_hwnd, nShow);
-    UpdateWindow(g_hwnd);
+    ShowWindow(hwnd_, show);
+    return true;
+}
 
-    // ── Message pump ──────────────────────────────────────────
+int App::run() {
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    engine_.stop();
+    destroyFonts();
+    return static_cast<int>(msg.wParam);
+}
 
-    if (g_captureThread.joinable()) g_captureThread.join();
+void App::createFonts() {
+    auto make = [this](int size, const wchar_t* face) {
+        LOGFONTW lf = {};
+        lf.lfHeight  = -px(size);
+        lf.lfWeight  = FW_NORMAL;
+        lf.lfQuality = CLEARTYPE_QUALITY;
+        lstrcpynW(lf.lfFaceName, face, LF_FACESIZE);
+        return CreateFontIndirectW(&lf);
+    };
+    destroyFonts();
+    body_   = make(14, L"Segoe UI");
+    strong_ = make(14, L"Segoe UI Semibold");
+    small_  = make(12, L"Segoe UI");
+    title_  = make(28, L"Segoe UI Semibold");
+    rate_   = make(40, L"Segoe UI Semibold");
+}
 
-    ConfigManager::save(g_cfgPath, engine);
-    engine.stop();
+void App::destroyFonts() {
+    for (HFONT* font : { &body_, &strong_, &small_, &title_, &rate_ }) {
+        if (*font) DeleteObject(*font);
+        *font = nullptr;
+    }
+}
 
-    if (g_font)      DeleteObject(g_font);
-    if (g_fontBold)  DeleteObject(g_fontBold);
-    if (g_fontTitle) DeleteObject(g_fontTitle);
-    if (g_fontSmall) DeleteObject(g_fontSmall);
+void App::applyTheme() {
+    theme_ = Theme::current();
+    const BOOL dark = theme_.dark;
+    DwmSetWindowAttribute(hwnd_, /*DWMWA_USE_IMMERSIVE_DARK_MODE*/ 20, &dark, sizeof(dark));
+    repaint();
+}
 
+// Layout
+
+void App::layout() {
+    HDC dc = GetDC(hwnd_);
+    const int left = px(MARGIN), right = px(WIDTH - MARGIN);
+    controls_.clear();
+
+    band_ = { 0, 0, px(WIDTH), px(96) };
+    const int mid = band_.bottom / 2;
+    controls_.push_back({ { Part::Switch, {} }, { right - px(56), mid - px(16), right, mid + px(16) } });
+
+    int y = band_.bottom + px(16);
+    rateRow_ = { left, y, right, y + px(52) };
+    y = rateRow_.bottom + px(8);
+    trace_ = { left, y, right, y + px(40) };
+    y = trace_.bottom + px(4);
+    axis_ = { left, y, right, y + px(16) };
+    y = axis_.bottom + px(12);
+
+    const int trackLeft = left + px(76), trackRight = right - px(68);
+    for (Part part : { Part::PressSlider, Part::ReleaseSlider }) {
+        controls_.push_back({ { part, {} }, { trackLeft, y, trackRight, y + px(36) } });
+        y += px(36);
+    }
+
+    rule1_ = y + px(16);
+    y = rule1_ + px(16);
+
+    keysHeading_ = { left, y, right, y + px(20) };
+    y = keysHeading_.bottom + px(12);
+    if (binds_.empty()) y += px(28);   // room for the hint
+    y = layoutCaps(dc, y);
+    if (capture_ == Capture::Bind) y = layoutCapturePanel(y + px(12), true);
+
+    rule2_ = y + px(20);
+    y = rule2_ + px(12);
+    layoutToggleRow(dc, y);
+    y = toggleRow_.bottom;
+    if (capture_ == Capture::Toggle) y = layoutCapturePanel(y + px(12), false);
+
+    notice_ = {};
+    if (saveFailed_) {
+        notice_ = { left, y + px(12), right, y + px(12 + 40) };
+        y = notice_.bottom;
+    }
+    height_ = y + px(16);
+
+    ReleaseDC(hwnd_, dc);
+    if (!find(focus_)) focus_ = { Part::Switch, {} };
+    fitWindow();
+}
+
+// Lays keycaps out left to right, wrapping, with "Add" last. Past a certain
+// number of rows the area stops growing and scrolls. Returns its bottom edge.
+int App::layoutCaps(HDC dc, int top) {
+    const int left = px(MARGIN), right = px(WIDTH - MARGIN);
+    const int capH = px(CAP_HEIGHT), gap = px(CAP_GAP), rowStep = capH + gap;
+    int x = left, row = 0;
+
+    auto place = [&](int width) {
+        width = std::min(width, right - left);
+        if (x > left && x + width > right) { x = left; ++row; }
+        const RECT r = { x, top + row * rowStep, x + width, top + row * rowStep + capH };
+        x += width + gap;
+        return r;
+    };
+
+    std::vector<Control> caps;
+    for (const auto& bind : binds_) {
+        const int glyph = bind.isMouse ? px(20) : 0;
+        const int label = measureText(dc, widen(bind.displayName), body_).cx;
+        const RECT r = place(px(14) + glyph + label + px(32));
+        // The remove button comes first so that it wins the hit test.
+        caps.push_back({ { Part::CapRemove, bind.id }, { r.right - px(32), r.top, r.right, r.bottom }, false });
+        caps.push_back({ { Part::Cap, bind.id }, r });
+    }
+    const int addWidth = px(34) + measureText(dc, L"Add", body_).cx + px(16);
+    caps.push_back({ { Part::Add, {} }, place(addWidth) });
+
+    // Show as many rows as the screen has room for.
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
+    const int belowCaps = px(260);   // capture panel, toggle row, title bar
+    const int fits      = (heightOf(mi.rcWork) - top - belowCaps) / rowStep;
+    const int visible   = std::min(row + 1, std::clamp(fits, 1, MAX_CAP_ROWS));
+
+    capsContent_ = (row + 1) * rowStep - gap;
+    capsView_    = { left, top, right, top + visible * rowStep - gap };
+    capsScroll_  = std::clamp(capsScroll_, 0, std::max(0, capsContent_ - heightOf(capsView_)));
+
+    for (auto& control : caps) {
+        OffsetRect(&control.rect, 0, -capsScroll_);
+        controls_.push_back(std::move(control));
+    }
+    return capsView_.bottom;
+}
+
+int App::layoutCapturePanel(int top, bool withMouseButtons) {
+    const int left = px(MARGIN), right = px(WIDTH - MARGIN), pad = px(16);
+    panel_ = { left, top, right, top + px(withMouseButtons ? 124 : 76) };
+
+    const int cancelWidth = px(104);
+    controls_.push_back({ { Part::CancelCapture, {} },
+        { right - pad - cancelWidth, top + pad, right - pad, top + pad + px(32) } });
+
+    if (withMouseButtons) {
+        const int gap = px(CAP_GAP), width = (right - left - 2 * pad - 2 * gap) / 3;
+        int x = left + pad;
+        for (int button = 0; button < 3; ++button) {
+            const Part part = static_cast<Part>(static_cast<int>(Part::PickLeft) + button);
+            const bool free = !hasBind(KeyBind::makeMouse(button).id);
+            controls_.push_back({ { part, {} },
+                { x, panel_.bottom - pad - px(CAP_HEIGHT), x + width, panel_.bottom - pad }, free });
+            x += width + gap;
+        }
+    }
+    return panel_.bottom;
+}
+
+void App::layoutToggleRow(HDC dc, int top) {
+    const int right = px(WIDTH - MARGIN), capH = px(CAP_HEIGHT);
+    toggleRow_ = { px(MARGIN), top, right, top + capH };
+
+    const RECT change = { right - px(84), top, right, top + capH };
+    controls_.push_back({ { Part::ChangeToggle, {} }, change });
+
+    const int label = measureText(dc, widen(KeyMap::vkToDisplayName(engine_.getToggleVk())), body_).cx;
+    toggleCap_ = { change.left - px(8) - label - px(28), top, change.left - px(8), top + capH };
+}
+
+// Sizes the window to its content, keeping it on screen.
+void App::fitWindow() {
+    RECT want = { 0, 0, px(WIDTH), height_ };
+    AdjustWindowRectExForDpi(&want, GetWindowLongW(hwnd_, GWL_STYLE), FALSE, 0, dpi_);
+
+    RECT now;
+    GetWindowRect(hwnd_, &now);
+    if (widthOf(now) == widthOf(want) && heightOf(now) == heightOf(want)) return;
+
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
+    int top = now.top;
+    if (now.bottom <= mi.rcWork.bottom && top + heightOf(want) > mi.rcWork.bottom) {
+        top = std::max(mi.rcWork.top, mi.rcWork.bottom - heightOf(want));
+    }
+    SetWindowPos(hwnd_, nullptr, now.left, top, widthOf(want), heightOf(want),
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void App::scrollCapsTo(int offset) {
+    offset = std::clamp(offset, 0, capsContent_ - heightOf(capsView_));
+    if (offset == capsScroll_) return;
+    capsScroll_ = offset;
+    changed();
+}
+
+// Painting
+
+void App::paint(HDC dc) {
+    Canvas c(dc);
+    c.fill({ 0, 0, px(WIDTH), height_ }, theme_.canvas);
+
+    paintBand(c);
+    paintRate(c, dc);
+    paintTrace(c);
+    paintSlider(c, { Part::PressSlider, {} },   L"Key down", engine_.pressMs.load());
+    paintSlider(c, { Part::ReleaseSlider, {} }, L"Key up",   engine_.releaseMs.load());
+
+    c.fill({ px(MARGIN), rule1_, px(WIDTH - MARGIN), rule1_ + px(1) }, theme_.line);
+    paintCaps(c);
+
+    c.fill({ px(MARGIN), rule2_, px(WIDTH - MARGIN), rule2_ + px(1) }, theme_.line);
+    paintToggleRow(c);
+
+    if (capture_ != Capture::None) paintCapturePanel(c);
+    if (saveFailed_) {
+        c.text(L"Couldn't save your settings. Move HyperClicker to a folder you can write to.",
+               notice_, body_, theme_.alert, DT_WORDBREAK);
+    }
+}
+
+void App::paintBand(Canvas& c) {
+    const COLORREF ink = mix(theme_.ink, theme_.onLive, switchPos_);
+    c.fill(band_, mix(theme_.surface, theme_.live, switchPos_));
+
+    std::wstring detail;
+    if (!on_) {
+        detail = L"Press " + widen(KeyMap::vkToDisplayName(engine_.getToggleVk())) + L" to turn on";
+    } else if (binds_.empty()) {
+        detail = L"Add a key below to get started";
+    } else if (firing_.empty()) {
+        detail = L"Hold a key below to repeat it";
+    } else {
+        for (const auto& bind : binds_) {
+            if (std::find(firing_.begin(), firing_.end(), bind.id) == firing_.end()) continue;
+            detail += (detail.empty() ? L"Repeating " : L", ") + widen(bind.displayName);
+        }
+    }
+
+    const int left = px(MARGIN), right = px(WIDTH - MARGIN - 56 - 16);
+    c.text(on_ ? L"On" : L"Off", { left, px(16), right, px(16 + 38) }, title_, ink,
+           DT_SINGLELINE | DT_VCENTER);
+    c.text(detail, { left, px(56), right, px(56 + 20) }, body_,
+           mix(theme_.muted, theme_.onLive, switchPos_), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    const Target target{ Part::Switch, {} };
+    const RECT   r      = find(target)->rect;
+    const float  radius = heightOf(r) / 2.0f;
+    const COLORREF off  = hot_ == target ? theme_.ink : theme_.edge;
+    c.fillRound(r, radius, mix(theme_.surface, theme_.onLive, switchPos_));
+    c.strokeRound(r, radius, static_cast<float>(px(2)), mix(off, theme_.onLive, switchPos_));
+
+    const float travel = widthOf(r) - 2 * radius;
+    c.circle(static_cast<float>(r.left + radius + travel * switchPos_), r.top + radius,
+             radius - px(pressed_ == target ? 8 : 7), mix(off, theme_.live, switchPos_));
+    paintFocus(c, target, r, radius, ink);
+}
+
+void App::paintRate(Canvas& c, HDC dc) {
+    const std::wstring number = formatRate(1000.0 / (engine_.pressMs.load() + engine_.releaseMs.load()));
+    c.text(number, rateRow_, rate_, theme_.ink);
+
+    RECT unit = rateRow_;
+    unit.left += measureText(dc, number, rate_).cx + px(8);
+    unit.top  += fontAscent(dc, rate_) - fontAscent(dc, body_);   // same baseline
+    c.text(L"per second", unit, body_, theme_.muted);
+}
+
+// The chosen timing as a square wave, drawn to scale: up while the key is
+// down, along the bottom in the gap between presses.
+void App::paintTrace(Canvas& c) {
+    const int press  = engine_.pressMs.load();
+    const int period = press + engine_.releaseMs.load();
+
+    constexpr int SPANS[] = { 10, 20, 50, 100, 200, 500, 1000, 2000, 5000 };
+    const int* span = std::find_if(std::begin(SPANS), std::end(SPANS) - 1,
+                                   [&](int s) { return s >= period * 4; });
+
+    const int      stroke = px(2);
+    const COLORREF line   = mix(theme_.muted, theme_.ink, switchPos_);
+    const COLORREF fill   = mix(theme_.line, theme_.live, switchPos_);
+    const int      base   = trace_.bottom - stroke;
+    auto at = [&](int ms) {
+        return trace_.left + MulDiv(widthOf(trace_) - stroke, std::min(ms, *span), *span);
+    };
+
+    for (int t = 0; t < *span; t += period) {
+        const int up = at(t), down = at(t + press), next = at(t + period);
+        c.fill({ up, trace_.top, down, base }, fill);
+        c.fill({ up, trace_.top, down + stroke, trace_.top + stroke }, line);
+        c.fill({ up, trace_.top, up + stroke, trace_.bottom }, line);
+        if (t + press >= *span) break;   // runs off the right-hand edge
+        c.fill({ down, trace_.top, down + stroke, trace_.bottom }, line);
+        c.fill({ down, base, next + stroke, trace_.bottom }, line);
+    }
+
+    c.text(L"0", axis_, small_, theme_.muted);
+    c.text(formatMs(*span), axis_, small_, theme_.muted, DT_RIGHT);
+}
+
+void App::paintSlider(Canvas& c, const Target& target, const std::wstring& label, int ms) {
+    const RECT r = find(target)->rect;
+    c.text(label, { px(MARGIN), r.top, r.left, r.bottom }, body_, theme_.ink, DT_SINGLELINE | DT_VCENTER);
+    c.text(formatMs(ms), { r.right, r.top, px(WIDTH - MARGIN), r.bottom }, body_, theme_.ink,
+           DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+
+    const int   mid    = (r.top + r.bottom) / 2, half = px(2);
+    const float radius = static_cast<float>(px(8));
+    const float x      = static_cast<float>(r.left + radius + (widthOf(r) - 2 * radius) * msToPosition(ms));
+    c.fillRound({ r.left, mid - half, r.right, mid + half }, static_cast<float>(half), theme_.edge);
+    c.fillRound({ r.left, mid - half, static_cast<LONG>(x), mid + half }, static_cast<float>(half), theme_.ink);
+
+    const bool grabbed = pressed_ == target;
+    c.circle(x, static_cast<float>(mid), radius + px(3), theme_.canvas);
+    c.circle(x, static_cast<float>(mid), radius + (grabbed || hot_ == target ? px(1) : 0), theme_.ink);
+
+    const int ring = px(8);
+    paintFocus(c, target, { static_cast<LONG>(x) - ring, mid - ring, static_cast<LONG>(x) + ring, mid + ring },
+               radius, theme_.ink);
+}
+
+void App::paintCaps(Canvas& c) {
+    c.text(L"Keys to repeat", keysHeading_, strong_, theme_.ink, DT_SINGLELINE | DT_VCENTER);
+    if (binds_.empty()) {
+        c.text(L"Nothing here yet. Add a key, then hold it to repeat it.",
+               { px(MARGIN), keysHeading_.bottom + px(8), px(WIDTH - MARGIN), keysHeading_.bottom + px(28) },
+               body_, theme_.muted, DT_SINGLELINE | DT_VCENTER);
+    }
+
+    // Leave room around the edge for focus rings.
+    const int ring = px(4);
+    c.beginClip({ capsView_.left - ring, capsView_.top - ring, capsView_.right + ring, capsView_.bottom + ring });
+    for (const auto& bind : binds_) paintCap(c, bind);
+    paintButton(c, { Part::Add, {} }, L"Add");
+    c.endClip();
+
+    if (capsContent_ > heightOf(capsView_)) {
+        const int view = heightOf(capsView_), x = px(WIDTH - MARGIN / 2) - px(2);
+        const int size = std::max(px(24), MulDiv(view, view, capsContent_));
+        const int top  = capsView_.top + MulDiv(view - size, capsScroll_, capsContent_ - view);
+        c.fillRound({ x, top, x + px(4), top + size }, static_cast<float>(px(2)), theme_.edge);
+    }
+}
+
+void App::paintCap(Canvas& c, const KeyBind& bind) {
+    const Target target{ Part::Cap, bind.id }, remove{ Part::CapRemove, bind.id };
+    const RECT   r    = find(target)->rect;
+    const bool   live = std::find(firing_.begin(), firing_.end(), bind.id) != firing_.end();
+    paintKeycap(c, r, live);
+
+    const COLORREF ink  = live ? theme_.onLive : theme_.ink;
+    const int      drop = live ? px(1) : 0;
+    const int      cy   = (r.top + r.bottom) / 2 - px(1) + drop;
+    int x = r.left + px(14);
+    if (bind.isMouse) {
+        paintMouseGlyph(c, x, cy, bind.mouseButton, ink);
+        x += px(20);
+    }
+    c.text(widen(bind.displayName), { x, r.top - px(2) + drop, r.right - px(32), r.bottom - px(2) + drop },
+           body_, ink, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    const bool     strong = hot_ == remove || (showFocus_ && focus_ == target);
+    const COLORREF cross  = live ? theme_.onLive : strong ? theme_.ink : theme_.muted;
+    const float    cx = r.right - px(17) + 0.5f, my = cy + 0.5f, arm = px(4) + (strong ? 0.5f : 0.0f);
+    const float    width = (strong ? 2.0f : 1.5f) * dpi_ / 96.0f;
+    c.line(cx - arm, my - arm, cx + arm, my + arm, width, cross);
+    c.line(cx - arm, my + arm, cx + arm, my - arm, width, cross);
+    paintFocus(c, target, r, static_cast<float>(px(6)), theme_.ink);
+}
+
+// A key with a thicker front edge; pressed down and lit while repeating.
+void App::paintKeycap(Canvas& c, const RECT& r, bool live) {
+    const float radius = static_cast<float>(px(6));
+    const int   b = px(1);
+    c.fillRound(r, radius, live ? theme_.ink : theme_.edge);
+    c.fillRound({ r.left + b, r.top + b, r.right - b, r.bottom - (live ? b : px(3)) }, radius - b,
+                live ? theme_.live : theme_.surface);
+}
+
+void App::paintButton(Canvas& c, const Target& target, const std::wstring& label, bool enabled) {
+    const RECT  r      = find(target)->rect;
+    const float radius = static_cast<float>(px(6));
+    const bool  hot    = enabled && hot_ == target, down = enabled && pressed_ == target;
+
+    c.fillRound(r, radius, mix(theme_.canvas, theme_.ink, down ? 0.16 : hot ? 0.08 : 0.0));
+    c.strokeRound(r, radius, static_cast<float>(px(1)),
+                  !enabled ? theme_.line : hot ? theme_.ink : theme_.edge);
+
+    const COLORREF ink = enabled ? theme_.ink : mix(theme_.canvas, theme_.muted, 0.6);
+    RECT text = r;
+    UINT align = DT_CENTER;
+    if (target.part == Part::Add) {
+        const float cx = r.left + px(20) + 0.5f, cy = (r.top + r.bottom) / 2 + 0.5f, arm = static_cast<float>(px(5));
+        const float width = 1.5f * dpi_ / 96.0f;
+        c.line(cx - arm, cy, cx + arm, cy, width, ink);
+        c.line(cx, cy - arm, cx, cy + arm, width, ink);
+        text.left += px(34);
+        align = DT_LEFT;
+    } else if (target.part >= Part::PickLeft && target.part <= Part::PickMiddle) {
+        const int button = static_cast<int>(target.part) - static_cast<int>(Part::PickLeft);
+        paintMouseGlyph(c, r.left + px(11), (r.top + r.bottom) / 2, button, ink);
+        text.left += px(31);
+        align = DT_LEFT;
+    }
+    text.top    -= px(1);
+    text.bottom -= px(1);
+    c.text(label, text, body_, ink, DT_SINGLELINE | DT_VCENTER | align);
+    paintFocus(c, target, r, radius, theme_.ink);
+}
+
+// A small mouse with the given button filled in.
+void App::paintMouseGlyph(Canvas& c, int x, int cy, int button, COLORREF color) {
+    const RECT  body  = { x, cy - px(8), x + px(12), cy + px(8) };
+    const float width = 1.5f * dpi_ / 96.0f;
+    if (button == 2) {
+        c.line(x + px(6), static_cast<float>(cy - px(4)), x + px(6), static_cast<float>(cy - px(1)),
+               width * 1.5f, color);
+    } else {
+        const int left = button == 0 ? body.left : x + px(6);
+        c.fillTopCorner({ left, body.top, left + px(6), cy }, static_cast<float>(px(6)), button == 0, color);
+    }
+    c.strokeRound(body, static_cast<float>(px(6)), width, color);
+}
+
+void App::paintCapturePanel(Canvas& c) {
+    c.fillRound(panel_, static_cast<float>(px(8)), theme_.surface);
+
+    const bool bind = capture_ == Capture::Bind;
+    const int  left = panel_.left + px(16), right = find({ Part::CancelCapture, {} })->rect.left - px(12);
+    const int  top  = panel_.top + px(12);
+    c.text(bind ? L"Press the key to repeat" : L"Press the new on/off key",
+           { left, top, right, top + px(20) }, strong_, theme_.ink, DT_SINGLELINE | DT_VCENTER);
+
+    std::wstring detail = !captureError_.empty() ? captureError_
+                        : bind                   ? L"Or pick a mouse button."
+                                                 : L"It will work in every window.";
+    c.text(detail, { left, top + px(20), right, top + px(40) }, body_,
+           captureError_.empty() ? theme_.muted : theme_.alert, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    paintButton(c, { Part::CancelCapture, {} }, L"Cancel (Esc)");
+    if (bind) {
+        for (int button = 0; button < 3; ++button) {
+            const Target target{ static_cast<Part>(static_cast<int>(Part::PickLeft) + button), {} };
+            paintButton(c, target, widen(KeyMap::mouseButtonName(button)), find(target)->focusable);
+        }
+    }
+}
+
+void App::paintToggleRow(Canvas& c) {
+    c.text(L"On/off key", toggleRow_, strong_, theme_.ink, DT_SINGLELINE | DT_VCENTER);
+    paintKeycap(c, toggleCap_, false);
+    RECT label = toggleCap_;
+    OffsetRect(&label, 0, -px(2));
+    c.text(widen(KeyMap::vkToDisplayName(engine_.getToggleVk())), label, body_, theme_.ink,
+           DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    paintButton(c, { Part::ChangeToggle, {} }, L"Change");
+}
+
+void App::paintFocus(Canvas& c, const Target& target, const RECT& r, float radius, COLORREF color) {
+    if (!showFocus_ || focus_ != target) return;
+    c.strokeRound(inset(r, -px(4)), radius + px(4), static_cast<float>(px(2)), color);
+}
+
+// Interaction
+
+const Control* App::find(const Target& target) const {
+    for (const auto& control : controls_) {
+        if (control.target == target) return &control;
+    }
+    return nullptr;
+}
+
+Target App::hitTest(POINT p) const {
+    for (const auto& control : controls_) {
+        const Part part  = control.target.part;
+        const bool inCaps = part == Part::Cap || part == Part::CapRemove || part == Part::Add;
+        if (inCaps && !contains(capsView_, p)) continue;
+        if (!control.focusable && part != Part::CapRemove) continue;   // disabled
+        if (contains(control.rect, p)) return control.target;
+    }
+    return {};
+}
+
+void App::setHot(const Target& target) {
+    if (hot_ == target) return;
+    hot_ = target;
+    repaint();
+}
+
+void App::moveFocus(int step) {
+    std::vector<Target> order;
+    for (const auto& control : controls_) {
+        if (control.focusable) order.push_back(control.target);
+    }
+    const auto it = std::find(order.begin(), order.end(), focus_);
+    const int  n  = static_cast<int>(order.size());
+    focus_ = order[(static_cast<int>(it - order.begin()) + step + n) % n];
+
+    const Part part = focus_.part;
+    if (part == Part::Cap || part == Part::Add) {
+        const RECT r = find(focus_)->rect;
+        if (r.top < capsView_.top)            scrollCapsTo(capsScroll_ - (capsView_.top - r.top));
+        else if (r.bottom > capsView_.bottom) scrollCapsTo(capsScroll_ + (r.bottom - capsView_.bottom));
+    }
+    repaint();
+}
+
+void App::activate(const Target& target) {
+    switch (target.part) {
+        case Part::Switch:        engine_.toggle();                break;
+        case Part::Add:           beginCapture(Capture::Bind);     break;
+        case Part::ChangeToggle:  beginCapture(Capture::Toggle);   break;
+        case Part::CancelCapture: endCapture();                    break;
+        case Part::CapRemove:     removeBind(target.bindId);       break;
+        case Part::PickLeft:
+        case Part::PickRight:
+        case Part::PickMiddle:
+            addBind(KeyBind::makeMouse(static_cast<int>(target.part) - static_cast<int>(Part::PickLeft)));
+            break;
+        default: break;
+    }
+}
+
+// Returns true if the key was used up here.
+bool App::onKeyDown(WPARAM vk, LPARAM lp) {
+    // While capturing, the hook delivers the key; see onCaptured().
+    if (capture_ != Capture::None || ignoreKeysUntilUp_) return true;
+    if (vk == engine_.getToggleVk()) return true;
+    // Trying out a bind with this window focused must not press its buttons.
+    if (on_ && hasBind("kb:" + std::to_string(vk))) return true;
+
+    const bool repeat   = (lp & (1 << 30)) != 0;
+    const bool onSlider = focus_.part == Part::PressSlider || focus_.part == Part::ReleaseSlider;
+    switch (vk) {
+        case VK_TAB:
+            if (showFocus_) moveFocus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+            showFocus_ = true;
+            repaint();
+            return true;
+        case VK_SPACE:
+        case VK_RETURN:
+            if (repeat) return true;
+            // Show where the focus is before acting on it.
+            if (showFocus_) activate(focus_);
+            showFocus_ = true;
+            repaint();
+            return true;
+        case VK_DELETE:
+        case VK_BACK:
+            if (focus_.part != Part::Cap || repeat) return false;
+            removeBind(focus_.bindId);
+            return true;
+        case VK_LEFT:  case VK_DOWN: if (onSlider) nudgeSlider(-1);  return onSlider;
+        case VK_RIGHT: case VK_UP:   if (onSlider) nudgeSlider(1);   return onSlider;
+        case VK_NEXT:                if (onSlider) nudgeSlider(-10); return onSlider;
+        case VK_PRIOR:               if (onSlider) nudgeSlider(10);  return onSlider;
+    }
+    return false;
+}
+
+void App::dragSlider(int x) {
+    const RECT   r      = find(pressed_)->rect;
+    const double radius = px(8);
+    const int    ms     = positionToMs((x - r.left - radius) / (widthOf(r) - 2 * radius));
+    (pressed_.part == Part::PressSlider ? engine_.pressMs : engine_.releaseMs).store(ms);
+    scheduleSave();
+    repaint();
+}
+
+void App::nudgeSlider(int delta) {
+    auto& value = focus_.part == Part::PressSlider ? engine_.pressMs : engine_.releaseMs;
+    value.store(std::clamp(value.load() + delta, MacroEngine::MIN_MS, MacroEngine::MAX_MS));
+    scheduleSave();
+    repaint();
+}
+
+// Capture and binds
+
+void App::beginCapture(Capture mode) {
+    if (capture_ != mode) captureError_.clear();
+    capture_ = mode;
+    const int number = ++captureNumber_;
+    engine_.beginCapture([hwnd = hwnd_, number](WORD vk) {
+        PostMessageW(hwnd, WM_APP_KEY_CAPTURED, vk, number);
+    });
+    changed();
+}
+
+void App::endCapture() {
+    engine_.cancelCapture();
+    ++captureNumber_;   // disregards a key already on its way
+    capture_ = Capture::None;
+    captureError_.clear();
+    binds_ = engine_.getBinds();
+    changed();
+}
+
+void App::onCaptured(WORD vk) {
+    // The same press also reaches the window as an ordinary key message.
+    ignoreKeysUntilUp_ = GetAsyncKeyState(vk) < 0;
+
+    if (vk == VK_ESCAPE) {
+        endCapture();
+        return;
+    }
+
+    const std::wstring name  = widen(KeyMap::vkToDisplayName(vk));
+    const bool         bound = hasBind("kb:" + std::to_string(vk));
+    if (capture_ == Capture::Bind) {
+        if (bound)                             captureError_ = name + L" is already in the list.";
+        else if (vk == engine_.getToggleVk()) captureError_ = name + L" is the on/off key.";
+        else {
+            addBind(KeyBind::makeKeyboard(vk));
+            return;
+        }
+    } else {
+        if (bound) captureError_ = name + L" is in the list above.";
+        else {
+            engine_.setToggleVk(vk);
+            scheduleSave();
+            endCapture();
+            return;
+        }
+    }
+    beginCapture(capture_);   // that key was taken; wait for another
+}
+
+void App::addBind(const KeyBind& bind) {
+    engine_.addBind(bind);
+    scheduleSave();
+    capsScroll_ = capsContent_;   // layout() clamps this, leaving the end in view
+    endCapture();
+}
+
+// By value: callers pass focus_.bindId, which changes in here.
+void App::removeBind(std::string id) {
+    const auto it = std::find_if(binds_.begin(), binds_.end(), [&](const KeyBind& b) { return b.id == id; });
+    if (it == binds_.end()) return;
+    const auto next = std::next(it);
+    if (focus_.bindId == id) {
+        focus_ = next != binds_.end() ? Target{ Part::Cap, next->id } : Target{ Part::Add, {} };
+    }
+    engine_.removeBind(id);
+    binds_ = engine_.getBinds();
+    scheduleSave();
+    onEngineChanged();
+    changed();
+}
+
+bool App::hasBind(const std::string& id) const {
+    return std::any_of(binds_.begin(), binds_.end(), [&](const KeyBind& b) { return b.id == id; });
+}
+
+// State
+
+void App::onEngineChanged() {
+    firing_.clear();
+    for (const auto& bind : binds_) {
+        if (engine_.isFiring(bind.id)) firing_.push_back(bind.id);
+    }
+
+    const bool on = engine_.active.load();
+    if (on != on_) {
+        on_ = on;
+        if (animationsEnabled()) {
+            switchFrom_  = switchPos_;
+            switchStart_ = GetTickCount64();
+            SetTimer(hwnd_, TIMER_ANIMATE, USER_TIMER_MINIMUM, nullptr);
+        } else {
+            switchPos_ = on_ ? 1.0 : 0.0;
+        }
+    }
+    repaint();
+}
+
+void App::tickAnimation() {
+    const double t = std::min(1.0, static_cast<double>(GetTickCount64() - switchStart_) / SWITCH_MS);
+    const double eased = t < 1.0 ? 1.0 - std::pow(2.0, -10.0 * t) : 1.0;   // ease-out expo
+    switchPos_ = switchFrom_ + ((on_ ? 1.0 : 0.0) - switchFrom_) * eased;
+    if (t >= 1.0) KillTimer(hwnd_, TIMER_ANIMATE);
+    repaint();
+}
+
+void App::scheduleSave() {
+    SetTimer(hwnd_, TIMER_SAVE, SAVE_DELAY_MS, nullptr);
+}
+
+void App::save() {
+    KillTimer(hwnd_, TIMER_SAVE);
+    const bool failed = !ConfigManager::save(configPath_, engine_);
+    if (failed != saveFailed_) {
+        saveFailed_ = failed;
+        changed();
+    }
+}
+
+// Messages
+
+LRESULT CALLBACK App::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    // Messages sent during CreateWindowEx arrive before there is a layout.
+    if (!app || !app->hwnd_) return DefWindowProcW(hwnd, msg, wp, lp);
+    return app->handle(msg, wp, lp);
+}
+
+LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
+    const POINT point = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };   // mouse messages only
+
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd_, &ps);
+            RECT client;
+            GetClientRect(hwnd_, &client);
+            HDC     buffer = CreateCompatibleDC(dc);
+            HBITMAP bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
+            HGDIOBJ old    = SelectObject(buffer, bitmap);
+            paint(buffer);
+            BitBlt(dc, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
+            SelectObject(buffer, old);
+            DeleteObject(bitmap);
+            DeleteDC(buffer);
+            EndPaint(hwnd_, &ps);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE:
+            if (!trackingLeave_) {
+                TRACKMOUSEEVENT track = { sizeof(track), TME_LEAVE, hwnd_, 0 };
+                trackingLeave_ = TrackMouseEvent(&track) != FALSE;
+            }
+            if (pressed_.part == Part::PressSlider || pressed_.part == Part::ReleaseSlider) {
+                dragSlider(point.x);
+            } else {
+                setHot(hitTest(point));
+            }
+            return 0;
+
+        case WM_MOUSELEAVE:
+            trackingLeave_ = false;
+            setHot({});
+            return 0;
+
+        case WM_LBUTTONDOWN:
+            // Repeated clicks that started in another window and drifted here.
+            if (engine_.isFiring("mouse:0")) return 0;
+            pressed_   = hitTest(point);
+            showFocus_ = false;
+            SetCapture(hwnd_);
+            if (const Control* control = find(pressed_); control && control->focusable) focus_ = pressed_;
+            if (pressed_.part == Part::PressSlider || pressed_.part == Part::ReleaseSlider) dragSlider(point.x);
+            repaint();
+            return 0;
+
+        case WM_LBUTTONUP: {
+            const Target released = std::exchange(pressed_, {});
+            ReleaseCapture();
+            if (released.part != Part::None && hitTest(point) == released) activate(released);
+            setHot(hitTest(point));
+            repaint();
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED:
+            pressed_ = {};
+            repaint();
+            return 0;
+
+        case WM_MOUSEWHEEL:
+            scrollCapsTo(capsScroll_ - MulDiv(GET_WHEEL_DELTA_WPARAM(wp), px(CAP_HEIGHT + CAP_GAP), WHEEL_DELTA));
+            return 0;
+
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            if (msg == WM_SYSKEYDOWN && wp == VK_F4) break;   // Alt+F4 always closes
+            if (onKeyDown(wp, lp)) return 0;
+            break;
+
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            // Swallowed too, or letting go of a captured Alt would open the system menu.
+            if (capture_ != Capture::None || ignoreKeysUntilUp_) {
+                ignoreKeysUntilUp_ = false;
+                return 0;
+            }
+            break;
+
+        case WM_ACTIVATE:
+            // Don't take a key typed into some other window.
+            if (LOWORD(wp) == WA_INACTIVE) {
+                ignoreKeysUntilUp_ = false;
+                if (capture_ != Capture::None) endCapture();
+            }
+            break;
+
+        case WM_APP_ENGINE_CHANGED:
+            onEngineChanged();
+            return 0;
+
+        case WM_APP_KEY_CAPTURED:
+            if (lp == captureNumber_) onCaptured(static_cast<WORD>(wp));
+            return 0;
+
+        case WM_TIMER:
+            if (wp == TIMER_ANIMATE) tickAnimation();
+            if (wp == TIMER_SAVE)    save();
+            return 0;
+
+        case WM_DPICHANGED: {
+            dpi_ = HIWORD(wp);
+            createFonts();
+            const RECT& r = *reinterpret_cast<const RECT*>(lp);
+            SetWindowPos(hwnd_, nullptr, r.left, r.top, widthOf(r), heightOf(r), SWP_NOZORDER | SWP_NOACTIVATE);
+            changed();
+            return 0;
+        }
+
+        case WM_SETTINGCHANGE:
+        case WM_SYSCOLORCHANGE:
+        case WM_THEMECHANGED:
+            applyTheme();
+            break;
+
+        case WM_DESTROY:
+            ConfigManager::save(configPath_, engine_);
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd_, msg, wp, lp);
+}
+
+} // namespace
+
+int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
+    // 1 ms timer resolution; the firing loop depends on it.
+    timeBeginPeriod(1);
+
+    Gdiplus::GdiplusStartupInput gdiplusInput;
+    ULONG_PTR gdiplus = 0;
+    Gdiplus::GdiplusStartup(&gdiplus, &gdiplusInput, nullptr);
+
+    int result = 1;
+    {
+        App app;
+        if (app.init(instance, show)) result = app.run();
+    }
+
+    Gdiplus::GdiplusShutdown(gdiplus);
     timeEndPeriod(1);
-    return (int)msg.wParam;
+    return result;
 }
