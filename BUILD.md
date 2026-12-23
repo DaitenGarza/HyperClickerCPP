@@ -1,55 +1,38 @@
-# Build instructions
+# Building HyperClicker
 
-## Prerequisites
+## With Visual Studio
 
-* **Windows 10 / 11** (x64)
-* **Visual Studio 2022 Build Tools** (or full IDE) with the
-  *"Desktop development with C++"* workload — provides MSVC, the Windows SDK,
-  and MSBuild.
-* **CMake ≥ 3.15** — install from <https://cmake.org/> or `scoop install cmake`.
+You need:
 
-## Configure & build
+- Windows 10 or 11, 64-bit
+- [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) or its Build Tools, with the **Desktop development with C++** workload
+- [CMake](https://cmake.org/download/) 3.15 or newer (the workload above includes it)
 
-From a Git Bash / PowerShell / cmd prompt at the repository root:
+From the repository root:
 
 ```bat
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -A x64
 cmake --build build --config Release
 ```
 
-The output binary is:
+This gives you `build\bin\HyperClickerGUI.exe`. It links the C++ runtime statically, so you can copy it to another PC and run it as it is.
 
-```
-build\bin\HyperClickerCPP.exe
-```
+## With MinGW-w64
 
-It is statically linked against the MSVC CRT (`/MT`), so it runs on any
-Windows 10/11 machine with no redistributable installs.
+GCC 13 also works, including as a cross-compiler from Linux. It has to be the `posix` threads variant. Point CMake at it as usual; the project adds the flags it needs.
 
-## Run
+## Source map
 
-```bat
-build\bin\HyperClickerCPP.exe
-```
+| Path                          | What it does                                                    |
+|-------------------------------|-----------------------------------------------------------------|
+| `src/MacroEngine.*`           | Tracks held keys and runs one repeating thread for each         |
+| `src/HookManager.*`           | Receives keyboard and mouse input from Windows on its own thread |
+| `src/InputSimulator.*`        | Sends the repeated presses                                      |
+| `src/KeyMap.*`                | Key codes, scan codes and key names                             |
+| `src/ConfigManager.*`         | Reads and writes `hyperclicker.cfg`                             |
+| `src/gui_main.cpp`            | The window: layout, drawing, mouse and keyboard                 |
+| `src/Theme.*`, `src/Canvas.*` | Colours, and drawing helpers                                    |
+| `src/app.rc`                  | Icon, version details and manifest                               |
+| `tools/screenshot.ps1`        | Checks that the window starts, and takes the README pictures    |
 
-For input simulation in elevated apps (some games, anything launched as
-admin), launch the console *as Administrator*:
-
-```bat
-runas /user:Administrator build\bin\HyperClickerCPP.exe
-```
-
-## Test the SPACE rapid-fire
-
-1. Run `HyperClickerCPP.exe`.
-2. Open Notepad and click into the document so it has focus.
-3. Press **F6** — the console window prints `[ACTIVATED]`.
-4. Hold **SPACE**. Notepad fills with spaces at ~99 / second.
-5. Release SPACE — firing stops immediately.
-6. Press **F6** again to deactivate, then type `quit` in the console to exit.
-
-## Clean build
-
-```bat
-rmdir /s /q build
-```
+If you change `MacroEngine`, never wait on a repeating thread from a hook callback. That thread may be inside `SendInput`, which waits for the hook callback to return, so input across Windows stalls until the hook times out.

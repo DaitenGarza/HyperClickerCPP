@@ -6,9 +6,7 @@
 #include <windows.h>
 
 #include <fstream>
-#include <sstream>
 #include <string>
-#include <cstdlib>
 
 namespace {
 
@@ -42,38 +40,42 @@ bool bindFromId(const std::string& id, KeyBind& out) {
     return false;
 }
 
-} // namespace
-
-std::string ConfigManager::defaultPath() {
-    char exePath[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-    std::string p(exePath);
-    auto slash = p.find_last_of("\\/");
-    std::string dir = (slash == std::string::npos) ? "." : p.substr(0, slash);
-    return dir + "\\hyperclicker.cfg";
+bool validMs(int ms) {
+    return ms >= MacroEngine::MIN_MS && ms <= MacroEngine::MAX_MS;
 }
 
-bool ConfigManager::save(const std::string& path, const MacroEngine& engine) {
+} // namespace
+
+std::filesystem::path ConfigManager::defaultPath() {
+    // Wide API: the ANSI one mangles paths such as C:\Users\Łukasz.
+    std::wstring exe(MAX_PATH, L'\0');
+    DWORD len = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    while (len == exe.size()) {
+        exe.resize(exe.size() * 2);
+        len = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    }
+    exe.resize(len);
+    return std::filesystem::path(exe).replace_filename(L"hyperclicker.cfg");
+}
+
+bool ConfigManager::save(const std::filesystem::path& path, const MacroEngine& engine) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) return false;
 
-    // Casting away const to call non-const accessors. The methods are
-    // pure reads — they only acquire the engine's mutex briefly.
-    auto& mut = const_cast<MacroEngine&>(engine);
+    f << "# HyperClicker config v1\n";
+    f << "press_ms=" << engine.pressMs.load()   << "\n";
+    f << "release_ms=" << engine.releaseMs.load() << "\n";
+    f << "toggle_vk=" << static_cast<int>(engine.getToggleVk()) << "\n";
 
-    f << "# HyperClickerCPP config v1\n";
-    f << "press_ms=" << mut.pressMs.load()   << "\n";
-    f << "release_ms=" << mut.releaseMs.load() << "\n";
-    f << "toggle_vk=" << static_cast<int>(mut.getToggleVk()) << "\n";
-
-    for (const auto& b : mut.getBinds()) {
+    for (const auto& b : engine.getBinds()) {
         f << "bind=" << b.id << "\n";
     }
 
-    return f.good();
+    f.close();
+    return !f.fail();
 }
 
-bool ConfigManager::load(const std::string& path, MacroEngine& engine) {
+bool ConfigManager::load(const std::filesystem::path& path, MacroEngine& engine) {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return false;
 
@@ -92,11 +94,11 @@ bool ConfigManager::load(const std::string& path, MacroEngine& engine) {
         try {
             if (key == "press_ms") {
                 int ms = std::stoi(val);
-                if (ms >= 1 && ms <= 500) engine.pressMs.store(ms);
+                if (validMs(ms)) engine.pressMs.store(ms);
             }
             else if (key == "release_ms") {
                 int ms = std::stoi(val);
-                if (ms >= 1 && ms <= 500) engine.releaseMs.store(ms);
+                if (validMs(ms)) engine.releaseMs.store(ms);
             }
             else if (key == "cps") {
                 // Backwards-compat: older configs may use a CPS knob only.
@@ -114,7 +116,7 @@ bool ConfigManager::load(const std::string& path, MacroEngine& engine) {
             }
             // Unknown keys: silently skip.
         } catch (...) {
-            // std::stoi failure on a malformed line — ignore and move on.
+            // std::stoi failure on a malformed line — skip it.
         }
     }
     return true;
