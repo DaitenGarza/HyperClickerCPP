@@ -22,6 +22,7 @@
 #include "MacroEngine.h"
 
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -75,7 +76,7 @@ static HFONT        g_font       = nullptr;
 static HFONT        g_fontBold   = nullptr;
 static HFONT        g_fontTitle  = nullptr;
 static HFONT        g_fontSmall  = nullptr;
-static std::string  g_cfgPath;
+static std::filesystem::path g_cfgPath;
 
 // Captured at window creation; used for layout.
 static int g_dpi = 96;

@@ -1,15 +1,7 @@
 // main.cpp
 //
-// Console entry point for HyperClickerCPP.
-//
-//   * Boots the hook + macro engine.
-//   * Pre-binds SPACE so the test "hold SPACE → rapid SPACE" works
-//     immediately without any setup.
-//   * Provides a tiny line-based command shell (help, status, list,
-//     on/off, cps, add, addmouse, remove, toggle, quit).
-//   * Installs a Windows console-control handler so that Ctrl+C, the
-//     window's X button, and shutdown all release stuck keys before
-//     the process exits.
+// Console front end: a small line-based shell over MacroEngine, for scripted
+// use or for anyone who would rather not have a window.
 
 #include "ConfigManager.h"
 #include "HookManager.h"
@@ -25,11 +17,8 @@
 #include <sstream>
 #include <string>
 
-// ─── Forwarded global so the console handler can shut the engine down
-//     without going through main()'s scope.
+// For consoleCtrlHandler, which Windows calls with no context of ours.
 static MacroEngine* g_engine = nullptr;
-
-// ─── Helpers ─────────────────────────────────────────────────────
 
 static std::string trim(const std::string& s) {
     const auto first = s.find_first_not_of(" \t\r\n");
@@ -40,9 +29,7 @@ static std::string trim(const std::string& s) {
 
 static void printBanner() {
     std::cout
-        << "==============================================================\n"
-        << "  HyperClickerCPP v1.0  -  Low-level rapid-fire input macro\n"
-        << "==============================================================\n\n";
+        << "HyperClicker " HC_VERSION "\n\n";
 }
 
 static void printHelp() {
@@ -67,7 +54,7 @@ static void printHelp() {
 
 static void printStatus(MacroEngine& engine) {
     std::cout
-        << "  Status:     " << (engine.active.load() ? "ACTIVE" : "inactive") << "\n"
+        << "  Status:     " << (engine.active.load() ? "on" : "off") << "\n"
         << "  Press:      " << engine.pressMs.load()   << " ms\n"
         << "  Release:    " << engine.releaseMs.load() << " ms\n"
         << "  ~CPS:       " << engine.getCps()                                 << "\n"
@@ -86,13 +73,9 @@ static void printBinds(MacroEngine& engine) {
     }
 }
 
-// ─── Console control handler ─────────────────────────────────────
-//
-// Without this, hitting Ctrl+C or closing the console window kills the
-// process with all firing threads still alive — leaving the most-recently
-// pressed key stuck "down" until the user releases it physically. The
-// handler runs in a separate thread provided by the OS, so it's safe to
-// call engine.stop() from here.
+// Without this, Ctrl+C or closing the console kills the process mid-press and
+// leaves that key stuck down until the user taps it. Windows runs the handler
+// on its own thread, so calling engine.stop() here is safe.
 static BOOL WINAPI consoleCtrlHandler(DWORD ctrlType) {
     switch (ctrlType) {
         case CTRL_C_EVENT:
@@ -101,17 +84,11 @@ static BOOL WINAPI consoleCtrlHandler(DWORD ctrlType) {
         case CTRL_LOGOFF_EVENT:
         case CTRL_SHUTDOWN_EVENT:
             if (g_engine) g_engine->stop();
-            // Returning TRUE tells Windows we handled it, but for
-            // CTRL_CLOSE/LOGOFF/SHUTDOWN the OS terminates us anyway after
-            // a short timeout. That's fine — stop() above has already
-            // released the keys.
             return TRUE;
         default:
             return FALSE;
     }
 }
-
-// ─── Command handlers ────────────────────────────────────────────
 
 static bool handleAdd(MacroEngine& engine) {
     std::cout << "Press the key to bind (5 s timeout)..." << std::flush;
@@ -173,11 +150,9 @@ static bool handleToggleHotkey(MacroEngine& engine) {
     return true;
 }
 
-// ─── Entry point ─────────────────────────────────────────────────
-
 int main() {
-    // 1 ms timer resolution → preciseSleep() in MacroEngine becomes ~1 ms
-    //                         instead of the default ~15 ms.
+    // 1 ms timer resolution instead of the default ~15 ms; the firing loop
+    // depends on it.
     timeBeginPeriod(1);
 
     MacroEngine engine;
@@ -186,25 +161,21 @@ int main() {
     SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
 
     engine.setToggleCallback([](bool active) {
-        // Hook thread → main thread console.  std::cout is thread-safe
-        // for simple output but we add a newline + reprint the prompt
-        // so the user's typing isn't visually clobbered.
-        std::cout << "\n[" << (active ? "ACTIVATED" : "DEACTIVATED") << "]\n> "
+        // Reprint the prompt so the user can carry on typing.
+        std::cout << "\n[" << (active ? "on" : "off") << "]\n> "
                   << std::flush;
     });
 
     if (!engine.start()) {
-        std::cerr << "FATAL: Failed to install Windows hooks.\n"
-                  << "       (Try running this program as Administrator.)\n";
+        std::cerr << "Windows refused the keyboard and mouse hooks.\n"
+                  << "Security software can block them. Running as administrator may help.\n";
         timeEndPeriod(1);
         return 1;
     }
 
-    // Load previous settings if they exist; otherwise pre-bind SPACE so
-    // the basic test from the spec works out of the box.
-    const std::string cfgPath = ConfigManager::defaultPath();
-    const bool loaded = ConfigManager::load(cfgPath, engine);
-    if (!loaded || engine.getBinds().empty()) {
+    // First run: bind Space so there is something to try.
+    const auto cfgPath = ConfigManager::defaultPath();
+    if (!ConfigManager::load(cfgPath, engine)) {
         engine.addBind(KeyBind::makeKeyboard(VK_SPACE));
     }
 
@@ -212,10 +183,9 @@ int main() {
     printStatus(engine);
     std::cout << "\nBound keys:\n";
     printBinds(engine);
-    std::cout << "\n"
-              << "Press F6 to toggle macro on/off (works in any window).\n"
-              << "Hold SPACE while active to rapid-fire SPACE input.\n"
-              << "Type 'help' for the full command list.\n\n";
+    std::cout << "\nPress " << KeyMap::vkToDisplayName(engine.getToggleVk())
+              << " in any window to turn on, then hold a bound key to repeat it.\n"
+              << "Type 'help' for the command list.\n\n";
 
     std::string line;
     while (true) {
@@ -273,9 +243,9 @@ int main() {
 
         if (cmd == "save") {
             if (ConfigManager::save(cfgPath, engine)) {
-                std::cout << "Saved to " << cfgPath << "\n";
+                std::cout << "Saved to hyperclicker.cfg, next to the .exe.\n";
             } else {
-                std::cout << "Failed to write " << cfgPath << "\n";
+                std::cout << "Couldn't write hyperclicker.cfg. Is the folder read-only?\n";
             }
             continue;
         }
@@ -289,8 +259,6 @@ int main() {
         std::cout << "Unknown command: '" << cmd << "'.  Type 'help'.\n";
     }
 
-    // Graceful path: save, stop (releases held keys, joins firing
-    // threads), then tear down the hooks.
     ConfigManager::save(cfgPath, engine);
     engine.stop();
     g_engine = nullptr;

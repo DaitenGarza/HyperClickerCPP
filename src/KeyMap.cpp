@@ -58,10 +58,6 @@ std::string vkToDisplayName(WORD vk) {
         // Locks
         { VK_NUMLOCK, "Num Lock" }, { VK_SCROLL, "Scroll Lock" },
         { VK_SNAPSHOT, "Print Screen" },
-        // F-keys
-        { VK_F1,"F1" }, { VK_F2,"F2" }, { VK_F3,"F3" }, { VK_F4,"F4" },
-        { VK_F5,"F5" }, { VK_F6,"F6" }, { VK_F7,"F7" }, { VK_F8,"F8" },
-        { VK_F9,"F9" }, { VK_F10,"F10" }, { VK_F11,"F11" }, { VK_F12,"F12" },
         // OEM
         { VK_OEM_1, ";" }, { VK_OEM_PLUS, "=" }, { VK_OEM_COMMA, "," },
         { VK_OEM_MINUS, "-" }, { VK_OEM_PERIOD, "." }, { VK_OEM_2, "/" },
@@ -74,6 +70,7 @@ std::string vkToDisplayName(WORD vk) {
 
     if (vk >= '0' && vk <= '9') return std::string(1, static_cast<char>(vk));
     if (vk >= 'A' && vk <= 'Z') return std::string(1, static_cast<char>(vk));
+    if (vk >= VK_F1 && vk <= VK_F24)     return "F" + std::to_string(vk - VK_F1 + 1);
     if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
         return "Numpad " + std::to_string(vk - VK_NUMPAD0);
     }
@@ -90,9 +87,9 @@ std::string vkToDisplayName(WORD vk) {
 
 std::string mouseButtonName(int button) {
     switch (button) {
-        case 0: return "Left Click";
-        case 1: return "Right Click";
-        case 2: return "Middle Click";
+        case 0: return "Left click";
+        case 1: return "Right click";
+        case 2: return "Middle click";
         default: return "Mouse " + std::to_string(button);
     }
 }

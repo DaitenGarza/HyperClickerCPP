@@ -1,19 +1,16 @@
 // MacroEngine.h
 //
-// Wires HookManager and InputSimulator together:
-//   * Listens for the user's real key/mouse input via the hook.
-//   * For each bound key, spawns a dedicated firing thread when the user
-//     starts holding it, and tears that thread down when they release.
-//   * A toggle hotkey (default F6) flips the active state on/off.
-//   * Settings live behind atomics or a single mutex; everything is safe
-//     to call from any thread.
+// Repeats a key or mouse button for as long as the user physically holds it.
+//
+// Input arrives from HookManager on the hook thread; each held bind gets its
+// own firing thread, which sends events through InputSimulator. Every public
+// method is safe to call from any thread.
 
 #pragma once
 
 #include <windows.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
@@ -24,15 +21,15 @@
 #include <vector>
 
 struct KeyBind {
-    std::string id;            // canonical id: "kb:<vk>" or "mouse:<n>"
-    std::string displayName;   // e.g. "Left Shift", "Left Click"
+    std::string id;            // "kb:<vk>" or "mouse:<n>"
+    std::string displayName;   // "Left Shift", "Left click"
 
-    bool  isMouse    = false;
-    int   mouseButton = 0;     // valid if isMouse: 0/1/2
+    bool  isMouse     = false;
+    int   mouseButton = 0;     // isMouse only: 0 left, 1 right, 2 middle
 
-    WORD  vk          = 0;     // valid if !isMouse
-    WORD  scanCode    = 0;     // valid if !isMouse
-    bool  extended    = false; // valid if !isMouse
+    WORD  vk          = 0;     // keyboard only
+    WORD  scanCode    = 0;     // keyboard only
+    bool  extended    = false; // keyboard only
 
     static KeyBind makeKeyboard(WORD vk);
     static KeyBind makeMouse(int button);
@@ -40,70 +37,76 @@ struct KeyBind {
 
 class MacroEngine {
 public:
-    using ToggleCallback = std::function<void(bool active)>;
+    using ToggleCallback  = std::function<void(bool active)>;
+    using FiringCallback  = std::function<void()>;
+    using CaptureCallback = std::function<void(WORD vk)>;
+
+    static constexpr int MIN_MS = 1;
+    static constexpr int MAX_MS = 500;
 
     MacroEngine();
     ~MacroEngine();
 
-    bool start();          // installs hooks; false if hook setup failed
+    bool start();          // installs hooks; false if Windows refused them
     void stop();           // releases all keys, joins threads, removes hooks
 
-    // Live state
     std::atomic<bool> active{false};
 
-    // Timing — press and release durations are the actual primary controls.
-    // CPS is the derived "convenience" view (1000 / (press_ms + release_ms)).
-    std::atomic<int>  pressMs{5};        // 1..500
-    std::atomic<int>  releaseMs{5};      // 1..500
+    // How long each press is held, and the gap before the next one.
+    std::atomic<int>  pressMs{5};
+    std::atomic<int>  releaseMs{5};
 
-    int  getCps() const;                 // computed from pressMs + releaseMs
+    int  getCps() const;                 // derived: 1000 / (press + release)
     void setCps(int cps);                // splits evenly into press + release
 
-    // Toggle hotkey
+    // Changing the toggle key removes any bind on that key.
     void setToggleVk(WORD vk);
     WORD getToggleVk() const;
 
-    // Bind management. addBind returns false if the id already exists or
-    // matches the toggle hotkey.
+    // addBind returns false if the bind exists or is the toggle key.
     bool addBind(const KeyBind& bind);
     bool removeBind(const std::string& id);
-    std::vector<KeyBind> getBinds() const;
+    std::vector<KeyBind> getBinds() const;       // in the order they were added
 
-    // Programmatic toggle (also called by the hook when the toggle key fires).
+    bool isFiring(const std::string& id) const;
+
     void toggle();
 
-    // Block until the next physical keyboard press, or timeout.
-    // Returns the captured VK, or 0 on timeout / cancel.
-    WORD captureNextKey(int timeoutMs = 10000);
+    // Hands the next physical key press to `cb` instead of acting on it.
+    // `cb` runs once, on the hook thread, so it must return quickly.
+    void beginCapture(CaptureCallback cb);
     void cancelCapture();
 
+    // Blocking form of the above. Returns 0 on timeout.
+    WORD captureNextKey(int timeoutMs);
+
+    // Callbacks may run on the hook thread. Set them before start().
     void setToggleCallback(ToggleCallback cb);
+    void setFiringCallback(FiringCallback cb);
 
 private:
+    struct Firing;
+
     void onKey(WORD vk, bool down, bool injected);
     void onMouse(int button, bool down, bool injected);
+    void onHeldChanged(const std::string& id, bool down);
 
-    // Caller holds mutex_:
+    // Callers hold mutex_.
+    std::vector<KeyBind>::iterator findBindLocked(const std::string& id);
     void startFiringLocked(const KeyBind& bind);
-    // Caller does NOT hold mutex_:
-    void stopFiring(const std::string& id);
-    void stopAllFiring(bool keepHeldKeys);
+    bool stopFiringLocked(const std::string& id);
+    void reapFinishedLocked();
 
-    void fireLoop(KeyBind bind, std::shared_ptr<std::atomic<bool>> stopFlag);
+    void fireLoop(const KeyBind& bind, Firing& self);
 
-    mutable std::mutex mutex_;
-    WORD                                                   toggleVk_{VK_F6};
-    std::map<std::string, KeyBind>                         binds_;
-    std::map<std::string, std::shared_ptr<std::atomic<bool>>> stopFlags_;
-    std::map<std::string, std::thread>                     threads_;
-    std::set<std::string>                                  heldKeys_;
-
-    // Capture-mode state (separate locks so a long capture wait can never
-    // block the hook callback path).
-    std::atomic<bool>       captureMode_{false};
-    std::mutex              captureMutex_;
-    std::condition_variable captureCv_;
-    WORD                    capturedVk_{0};
+    mutable std::mutex                             mutex_;
+    WORD                                           toggleVk_{VK_F6};
+    std::vector<KeyBind>                           binds_;
+    std::map<std::string, std::shared_ptr<Firing>> firing_;
+    std::vector<std::shared_ptr<Firing>>           stopping_;
+    std::set<std::string>                          heldKeys_;
+    CaptureCallback                                captureCallback_;
 
     ToggleCallback toggleCallback_;
+    FiringCallback firingCallback_;
 };

@@ -3,7 +3,7 @@
 // Translates Windows virtual-key codes to / from hardware scan codes
 // and human-readable display names.
 //
-// Why scan codes? See docs/SCANCODES.md.
+// Why scan codes? See docs/scan-codes.md.
 
 #pragma once
 
@@ -24,7 +24,7 @@ WORD vkToScanCode(WORD vk);
 //
 // Includes: arrow keys, navigation block (Insert/Delete/Home/End/PgUp/PgDn),
 //           Right-Ctrl, Right-Alt, Win keys, Apps key, Numpad-/, NumLock,
-//           ScrollLock, PrintScreen.
+//           PrintScreen.
 bool isVkExtended(WORD vk);
 
 // Convert a virtual key code to a human-readable label
